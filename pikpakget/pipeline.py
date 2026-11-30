@@ -751,6 +751,12 @@ class Pipeline:
             local = os.path.getsize(final)
             if local == expected and self.existing_matches(final, node, record):
                 return final, 'existing'
+            if os.path.islink(final):
+                reason = '是符号链接'
+            elif local != expected:
+                reason = f'大小不同（本地 {local:,} 字节，分享 {expected:,} 字节）'
+            else:
+                reason = '未通过已有文件检查'
             owned = (record is not None and record.get('local') == final
                      and record.get('state') in ('downloaded', 'done')
                      and not getattr(self.args, 'verify', False))
@@ -764,10 +770,10 @@ class Pipeline:
                     clash = f'{base}-{suffix}'
                     suffix += 1
                 os.rename(final, clash)
-                self.log(f'目标同名文件不是本工具下的，改名让路 '
-                         f'{os.path.basename(clash)[:40]}', 'warn')
+                self.log(f'已有同名文件{reason}，原文件已改名保留为 {os.path.basename(clash)}',
+                         'warn')
             else:
-                self.log(f'已存在但大小不符（{human(local)} != {human(expected)}），重下', 'warn')
+                self.log(f'已有同名文件{reason}，重新下载', 'warn')
                 os.remove(final)
         seg_dir = f'{part}.segs{self.args.connections}'
         # a half-finished single-stream .part keeps its progress: resume it as-is
