@@ -74,6 +74,7 @@ The cloud staging folder is `Pack From Shared`. At the start of a download, the 
 | `--account NAME` | automatic | Use only this account, by label or the ID shown by `--accounts`; wait an hour after a traffic cap before retrying |
 | `--connections N` | `1` | Connections per file; values above 1 use `curl` segments |
 | `--max-files N` | unlimited | Limit file processing; failed attempts may also use a slot |
+| `--file PATH` | all | Select files by relative path within each linked folder. Supports `*` and `?` |
 | `--skip-ext EXT[,EXT...]` | empty | Skip files with matching extensions (case-insensitive, optional leading dot, e.g. `txt,.nfo`); not restored, downloaded, or counted |
 | `--limit N` | unlimited | Process only the first N links |
 | `--repeat N` | `1` | Maximum catalogue passes, including the first; 0 means unlimited. Network recovery has its own budget |
@@ -85,6 +86,10 @@ The cloud staging folder is `Pack From Shared`. At the start of a download, the 
 | `--skip-bad-lines` | off | Ignore unparsable link lines |
 
 See `python3 -m pikpakget --help` for all options.
+
+Use `--file 'folder/movie.mp4'` for an exact path relative to the linked folder. Matching is case-sensitive. Quote patterns to prevent shell expansion. `*` matches any number of characters and `?` matches one. Neither crosses `/`. Brackets are literal.
+
+Preview matches with `--file '189*' --dry-run`. Remove `--dry-run` to download all matches. Each link is matched independently and reports an error if nothing matches. Omit `--file` later to resume the full share.
 
 `--skip-ext` applies at listing time: `--dry-run`, `--inventory`, `--verify` audits, and downloads all plan against the filtered list. Skipped files use no `--max-files` slot and do not keep a link unfinished. Existing local files with a skipped extension are left untouched.
 

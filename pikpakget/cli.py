@@ -242,6 +242,9 @@ def build_parser():
                              'Other zero-progress passes stop early')
     parser.add_argument('--limit', type=int, default=0, help='process at most N links')
     parser.add_argument('--max-files', type=int, default=0, help='download at most N files')
+    parser.add_argument('--file', dest='file_pattern', metavar='PATH',
+                        help='select a relative file path in each share (case-sensitive, '
+                             '* and ? match within one path component)')
     parser.add_argument('--skip-ext', default='', metavar='EXT[,EXT...]',
                         help='skip files with these extensions, case-insensitive '
                              '(e.g. txt,nfo); skipped files are not restored, '

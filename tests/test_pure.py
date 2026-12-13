@@ -1717,6 +1717,57 @@ class TestSameShareTwoDownloads(RunLinkHarness):
 
 
 class TestShareLocalHierarchy(RunLinkHarness):
+    def selectable_share(self, pattern):
+        from pikpakget.cli import build_parser
+        self.pipeline.file_pattern = build_parser().parse_args(['--file', pattern]).file_pattern
+        nodes = [self.folder('A', 'D1'), self.folder('B', 'D2'),
+                 self.folder('子', 'D3', 'D1', 'A/子'),
+                 self.file('189.mp4', 'F1', 'D1', 'A/189.mp4'),
+                 self.file('189.mp4', 'F2', 'D2', 'B/189.mp4'),
+                 self.file('189.mp4', 'F3', 'D3', 'A/子/189.mp4'),
+                 self.file('189[1].mp4', 'F4'), self.file('189.txt', 'F5')]
+        self.pipeline.client.walk_share = lambda *a, **kw: {
+            'nodes': nodes, 'pass_code_token': 'TOKEN', 'truncated': False}
+        self.module.download_stream = self.fake_stream
+
+    def test_file_exact_then_full_share_reuses_finished_file(self):
+        self.selectable_share('A/子/189.mp4')
+        job = self.job()
+        self.assertEqual(self.pipeline.run([job]), 0)
+        self.assertEqual(len(self.downloads), 1)
+        self.assertTrue(os.path.isfile(os.path.join(self.lib, 'Series', 'A', '子', '189.mp4')))
+        self.assertFalse(os.path.exists(os.path.join(self.lib, 'Series', 'B')))
+        self.assertEqual(self.pipeline.state.link(job['url'])['pending_files'], 4)
+        self.pipeline.file_pattern = None
+        self.assertEqual(self.pipeline.run([job]), 0)
+        self.assertEqual(len(self.downloads), 5)
+
+    def test_file_wildcards_match_only_one_level_and_preserve_brackets(self):
+        self.selectable_share('?/189*')
+        self.assertEqual(self.pipeline.run([self.job()]), 0)
+        self.assertEqual(len(self.downloads), 2)
+        self.assertFalse(os.path.exists(os.path.join(self.lib, 'Series', 'A', '子')))
+        self.pipeline.file_pattern = '189[1].mp4'
+        self.assertEqual(self.pipeline.inventory(self.job())['files'][0]['id'], 'F4')
+
+    def test_file_preview_lists_matches_after_extension_filter(self):
+        self.selectable_share('189*')
+        self.pipeline.skip_ext = {'txt'}
+        self.pipeline.args.dry_run = True
+        messages = []
+        self.pipeline.log = messages.append
+        self.assertEqual(self.pipeline.run([self.job()]), 0)
+        self.assertIn('189[1].mp4', ' '.join(messages))
+        self.assertNotIn('189.txt', ' '.join(messages))
+        self.assertFalse(self.downloads)
+
+    def test_file_miss_never_prepares_or_cleans_workspace(self):
+        self.selectable_share('a/189.mp4')
+        self.pipeline.account_id = 'test'
+        self.pipeline.client.prepare_workspace = lambda: self.fail('unexpected workspace setup')
+        self.assertEqual(self.pipeline.run([self.job()]), 1)
+        self.assertFalse(self.downloads)
+
     def job(self):
         return {'url': 'https://mypikpak.com/s/EXAMPLEID1111111111',
                 'share_id': 'EXAMPLEID1111111111', 'pass_code': '',

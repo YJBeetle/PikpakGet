@@ -9,6 +9,7 @@ interrupted run resumable and a re-run harmless.
 """
 import collections
 import csv
+import fnmatch
 import json
 import os
 import re
@@ -418,6 +419,8 @@ class Pipeline:
         self.confirm_cleanup = confirm_cleanup
         self.auto_yes = getattr(args, 'yes', False)
         self.skip_ext = parse_skip_ext(getattr(args, 'skip_ext', ''))
+        self.file_pattern = getattr(args, 'file_pattern', None)
+        self.workspace_checked = False
         self.traffic_capped = False
         self.transient_failures = 0
         self.recovery = getattr(args, 'recovery_state', None) or RecoveryState()
@@ -550,10 +553,33 @@ class Pipeline:
                 else:
                     kept.append(node)
             files = kept
+        all_files = files
+        folders = [node for node in walked['nodes'] if node['is_folder']]
+        if self.file_pattern is not None:
+            if walked.get('truncated'):
+                raise PikPakError('分享清单被截断，无法完整匹配 --file')
+            # Brackets are common in filenames. Only * and ? are special.
+            pattern = self.file_pattern.replace('[', '[[]').split('/')
+            files = []
+            for node in all_files:
+                parts = node['path'].split('/')
+                if len(parts) == len(pattern) and all(
+                        fnmatch.fnmatchcase(part, glob) for part, glob in zip(parts, pattern)):
+                    files.append(node)
+            if not files:
+                raise PikPakError(f'--file 未匹配到可下载文件：{self.file_pattern}，'
+                                  '请检查相对路径和 --skip-ext')
+            if len({node['path'] for node in files}) != len(files):
+                raise PikPakError('--file 匹配到重复的相对路径，无法区分同名文件')
+            needed = {node.get('parent_id') for node in files}
+            for folder in reversed(folders):
+                if folder['id'] in needed:
+                    needed.add(folder.get('parent_id'))
+            folders = [folder for folder in folders if folder['id'] in needed]
         return {'title': walked.get('title') or '', 'token': walked['pass_code_token'],
+                'all_files': all_files,
                 'files': files, 'total': sum(node['size'] for node in files),
-                'folders': sum(1 for node in walked['nodes'] if node['is_folder']),
-                'folder_nodes': [node for node in walked['nodes'] if node['is_folder']],
+                'folders': len(folders), 'folder_nodes': folders,
                 'skipped': skipped,
                 'truncated': bool(walked.get('truncated'))}
 
@@ -1071,8 +1097,9 @@ class Pipeline:
         # further down is about that one file, not about the session
         self.auth_hits = 0
         files = sorted(report['files'], key=lambda node: node['size'])
+        all_files = report.get('all_files', files)
         link.update({'status': 'active', 'folder': job['folder'], 'title': report['title'],
-                     'total_bytes': report['total'], 'file_count': len(files),
+                     'total_bytes': sum(node['size'] for node in all_files), 'file_count': len(all_files),
                      'truncated': report['truncated']})
         if report['truncated']:
             # a capped listing must not be mistaken for "everything is done"
@@ -1085,6 +1112,12 @@ class Pipeline:
                  + (f'，后缀过滤跳过 {report["skipped"]} 个' if report.get('skipped') else ''))
         if self.args.dry_run:
             return 'planned'
+        if self.file_pattern is not None and not self.workspace_checked:
+            if self.account_id and not self.workspace_id:
+                self.workspace_id = self.client.prepare_workspace()
+            if self.workspace_id:
+                self.reclaim_workspace(0)
+            self.workspace_checked = True
         dest_dir = os.path.join(self.args.dest, job['folder'])
         try:
             folder_paths = self.local_folder_paths(report, dest_dir)
@@ -1322,12 +1355,15 @@ class Pipeline:
             self.log(f'{job["folder"]}: 已识别 {adopted} 个本地文件，跳过下载')
         # decided from the ids this listing produced, not from the url field on the
         # records: a key format change must never be able to hide unfinished work
-        pending = [node_id for node_id in (item['id'] for item in files)
+        pending = [node_id for node_id in (item['id'] for item in all_files)
                    if self.state.data['files'].get(file_key(key, node_id), {}).get('state')
                    not in ('done', 'too_big')]
         link['status'] = 'done' if not pending and not report['truncated'] else 'incomplete'
         link['pending_files'] = len(pending)
         self.state.save()
+        if self.file_pattern is not None:
+            selected = {node['id'] for node in files}
+            pending = [node_id for node_id in pending if node_id in selected]
         if pending:
             self.log(f'{job["folder"]}: 仍有 {len(pending)} 个文件未完成', 'warn')
         return 'ok' if not pending else 'incomplete'
@@ -1338,6 +1374,9 @@ class Pipeline:
                 return self.audit_existing(jobs[:self.args.limit or len(jobs)])
             for job in jobs[:self.args.limit or len(jobs)]:
                 report = self.inventory(job)
+                if self.file_pattern is not None:
+                    for node in report['files']:
+                        self.log(f'匹配：{node["path"]}（{human(node["size"])}）')
                 self.log(f'{job["folder"]}: 计划 {len(report["files"])} 个文件 / '
                          f'{human(report["total"])}'
                          + (f'，后缀过滤跳过 {report["skipped"]} 个'
@@ -1361,7 +1400,7 @@ class Pipeline:
             jobs = jobs[:self.args.limit]
 
         def prepare():
-            if jobs and self.account_id and not self.workspace_id:
+            if self.file_pattern is None and jobs and self.account_id and not self.workspace_id:
                 self.workspace_id = self.client.prepare_workspace()
             space = self.space()
             self.quota_limit = space['limit']
@@ -1371,7 +1410,7 @@ class Pipeline:
                      f'（回收站 {human(space["in_trash"])}）| '
                      f'本地可用 {human(shutil.disk_usage(self.args.dest).free)} | '
                      f'并发 {self.args.connections} 段')
-            if self.workspace_id:
+            if self.file_pattern is None and self.workspace_id:
                 self.reclaim_workspace(0)
             self.initialized = True
             return 'ready'
@@ -1411,19 +1450,22 @@ class Pipeline:
                 return 1
             # only this run's list: leftovers from earlier link files, or links the
             # user has since dropped, must not force another pass and a non-zero exit
-            unfinished = [job.get('key') or job_key(job) for job in jobs
-                          if self.state.link(job.get('key') or job_key(job))['status'] != 'done']
+            if self.file_pattern is not None:
+                unfinished = len(jobs) - tally['ok']
+            else:
+                unfinished = sum(self.state.link(job.get('key') or job_key(job))['status'] != 'done'
+                                 for job in jobs)
             if not unfinished:
                 return 0
             if self.files_done == before_done and self.bytes_done == before_bytes:
                 # nothing landed this pass: circling again would only burn quota and
                 # goodwill, so stop and let a human look
-                self.log(f'{len(unfinished)} 个链接仍未完成，且本轮零进展，停止重试。'
+                self.log(f'{unfinished} 个链接仍未完成，且本轮零进展，停止重试。'
                          '请看上面的失败原因后重跑同一命令', 'error')
                 return 1
             if self.args.repeat and pass_number >= self.args.repeat:
                 break
-            self.log(f'{len(unfinished)} 个链接未完成，进入下一轮补齐')
+            self.log(f'{unfinished} 个链接未完成，进入下一轮补齐')
             pass_number += 1
         self.log('仍有链接未完成；重跑同一命令即可从断点继续', 'warn')
         return 1
