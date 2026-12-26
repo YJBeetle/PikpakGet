@@ -12,6 +12,8 @@ back off and lower concurrency, a starved lane means segmentation is pointless h
 and a single stream will be faster.
 """
 import hashlib
+import http.client
+import re
 import os
 import shutil
 import subprocess
@@ -130,7 +132,7 @@ def plan_segments(total, connections, seg_dir):
             os.remove(path)
             have = 0
         plan.append({'index': index, 'path': path, 'start': start, 'end': end,
-                     'want': want, 'have': have})
+                     'want': want, 'have': have, 'total': total})
     return plan
 
 
@@ -177,7 +179,7 @@ def segment_request(item):
 def build_command(item, url):
     request = segment_request(item)
     return ['curl', '-sS', '--fail', '--speed-limit', str(STALL_LIMIT),
-            '--speed-time', str(STALL_SECONDS), '--retry', '2', '--retry-delay', '5',
+            '--speed-time', str(STALL_SECONDS), '--include', '--suppress-connect-headers',
             '--max-filesize', str(request['max_filesize']),
             '-r', request['range'], '-o', '-', '-A', 'Mozilla/5.0', url]
 
@@ -228,6 +230,33 @@ def reap(processes):
             process.wait()
 
 
+def _check_range(header, start, end, total):
+    match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', header or '', re.I)
+    if match:
+        first, last, length = map(int, match.groups())
+        if (first == start and first <= last < length and last == (end if end is not None else length - 1)
+                and (not total or length == total)):
+            return length
+    raise PikPakError('响应 Content-Range 与请求区间不符，保留原片段',
+                      network=True, action='download')
+
+
+def _read_segment_headers(pipe, bounds):
+    # curl emits headers before body bytes. Do not let a retry append another
+    # header block to the payload. The segment scheduler handles retries.
+    status = pipe.readline(65536).split()
+    if not status:
+        return False  # no HTTP response, leave diagnosis to the existing probe
+    if len(status) < 2 or status[1] != b'206':
+        raise PikPakError('分段请求未返回 HTTP 206', network=True, action='download')
+    try:
+        headers = http.client.parse_headers(pipe)
+    except http.client.HTTPException as error:
+        raise PikPakError('分段响应头损坏', network=True, action='download') from error
+    _check_range(headers.get('Content-Range'), *bounds)
+    return True
+
+
 def _drain(process, path):
     """Re-block curl's output into CHUNK-sized writes.
 
@@ -235,9 +264,12 @@ def _drain(process, path):
     dataset tuned for 1 MiB records, typically) sees far fewer, larger writes
     this way."""
     try:
+        bounds = getattr(process, 'bounds', None)
+        if bounds and not _read_segment_headers(process.stdout, bounds):
+            return
         with open(path, 'ab') as handle:
             shutil.copyfileobj(process.stdout, handle, CHUNK)
-    except OSError as error:
+    except (OSError, PikPakError) as error:
         process.sink_error = error
         try:
             process.terminate()
@@ -268,10 +300,12 @@ def _finish_segment_processes(processes):
 
 def _spawn(item, url):
     """Fetch one segment's remaining bytes in append mode."""
-    if segment_request(item)['remaining'] <= 0:
+    request = segment_request(item)
+    if request['remaining'] <= 0:
         return None
     process = subprocess.Popen(build_command(item, url), stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL)
+    process.bounds = (item['start'] + request['have'], item['end'], item['total'])
     process.sink_error = None
     process.sink = threading.Thread(target=_drain, args=(process, item['path']),
                                     daemon=True)
@@ -320,8 +354,13 @@ def download_stream(url, target, expected_size=0, resume_from=0, timeout=STALL_S
     except TRANSPORT_ERRORS as error:
         raise transport_error(error, action='download') from error
     with response:
-        if resume_from and response.status != 206:
-            written = 0                       # the server restarted the range
+        if response.status == 206:
+            expected_size = _check_range(response.headers.get('Content-Range'),
+                                         resume_from, None, expected_size)
+        elif response.status == 200:
+            written = 0  # full response, restart from the beginning
+        else:
+            raise PikPakError(f'下载响应状态异常 HTTP {response.status}', network=True)
         started = time.time()
         # Filesystem failures must reach the pipeline as OSError, not as a
         # network failure that refunds the attempt and encourages more traffic.

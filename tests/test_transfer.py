@@ -29,6 +29,9 @@ class _RangeHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = self._request()
         self.send_response(206 if self.headers.get('Range') else 200)
+        if self.headers.get('Range'):
+            start = int(self.headers['Range'].split('=')[1].split('-')[0])
+            self.send_header('Content-Range', f'bytes {start}-{start+len(body)-1}/{len(DATA)}')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)

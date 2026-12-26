@@ -93,6 +93,8 @@ class TestTaskNetworkRecovery(unittest.TestCase):
                 requests.append(start)
                 self.send_response(206 if start else 200)
                 self.send_header('Content-Length', str(len(PAYLOAD) - start))
+                if start:
+                    self.send_header('Content-Range', f'bytes {start}-{len(PAYLOAD)-1}/{len(PAYLOAD)}')
                 self.end_headers()
                 body = PAYLOAD[start:]
                 if len(requests) in empty_requests:

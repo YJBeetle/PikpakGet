@@ -71,3 +71,31 @@ class TestStreamErrors(unittest.TestCase):
         self.assertEqual(caught.exception.status, 403)
         self.assertFalse(caught.exception.network)
         failure.close()
+
+    def test_wrong_range_never_changes_prefix(self):
+        from pathlib import Path
+        for value in (None, 'bytes 0-1/4', 'bytes 2-2/4', 'bytes 2-3/5', 'invalid'):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as root:
+                path = Path(root, 'a.part')
+                path.write_bytes(b'ab')
+                response = self.response()
+                response.status = 206
+                response.headers = {'Content-Range': value}
+                response.read.side_effect = [b'ab', b'']
+                with mock.patch('urllib.request.urlopen', return_value=response):
+                    with self.assertRaises(PikPakError) as raised:
+                        download_stream('http://host/file', path, 4, 2)
+                self.assertTrue(raised.exception.transient)
+                self.assertEqual(path.read_bytes(), b'ab')
+
+    def test_segment_wrong_start_rejected_before_append(self):
+        from pikpakget.stream import _drain
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, '000')
+            path.write_bytes(b'ab')
+            process = mock.Mock(bounds=(2, 3, 8), stdout=io.BytesIO(
+                b'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/8\r\n\r\nab'))
+            _drain(process, path)
+            self.assertIsInstance(process.sink_error, PikPakError)
+            self.assertEqual(path.read_bytes(), b'ab')
