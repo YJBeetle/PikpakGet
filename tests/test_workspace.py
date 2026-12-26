@@ -44,3 +44,29 @@ class TestWorkspace(unittest.TestCase):
         self.cloud.list_folder.side_effect = [[self.item], [dict(self.item, id='new')]]
         self.pipeline.reclaim_workspace(0)
         self.cloud.cleanup.assert_not_called()
+
+    def test_accepted_restore_survives_poll_outage_and_restart(self):
+        self.record['restored_id'] = None
+        self.cloud.restore.return_value = {'restore_task_id': 'task'}
+        self.cloud.list_folder.side_effect = [
+            [], PikPakError('EOF', network=True), [self.item], [self.item]]
+        job = dict(share_id='share')
+        with self.assertRaises(PikPakError):
+            self.pipeline.restore_one(job, self.node, self.record, 'token')
+        self.args.yes = True
+        restarted = Pipeline(self.args, Mock(), client=self.cloud,
+                             account_id='user', workspace_id='pack')
+        rec = restarted.state.file('src', 'link')
+        self.assertEqual(rec['restore_task_id'], 'task')
+        restarted.reclaim_workspace(0)
+        self.cloud.cleanup.assert_not_called()
+        self.assertEqual(restarted.reuse_or_restore(job, self.node, rec, 'token'), 'copy')
+        self.assertNotIn('pending_restore', rec)
+        self.cloud.restore.assert_called_once()
+
+    def test_preflight_outage_allows_retry(self):
+        self.cloud.list_folder.return_value = []
+        self.cloud.restore.side_effect = PikPakError('captcha EOF', network=True)
+        with self.assertRaises(PikPakError):
+            self.pipeline.restore_one(dict(share_id='share'), self.node, self.record, '')
+        self.assertNotIn('pending_restore', self.record)

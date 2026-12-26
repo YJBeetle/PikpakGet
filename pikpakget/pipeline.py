@@ -23,7 +23,7 @@ from .progress import TransferProgress
 from .state import State, file_key, job_key
 from .stream import (PIECE_SIZES, SegmentRefused, download_segments, download_stream,
                      verify_content)
-from .errors import MutationOutcomeUnknown
+from .errors import MutationOutcomeUnknown, RestoreOutcomeUnknown
 from .network import (NETWORK_RETRY_WAITS, MAX_CONSECUTIVE_FAILURES, RecoveryState,
                       require_complete)
 
@@ -237,21 +237,39 @@ class Pipeline:
         return self.restore_one(job, node, record, token)
 
     def restore_one(self, job, node, record, token):
-        """Identify the new copy in the one folder used for restores.
-
-        A name collision can rename the copy, so compare IDs, size and hash,
-        never the display name. An interruption before the ID is saved leaves
-        an unknown entry that requires confirmation if space later runs short.
-        """
-        if not self.workspace_id:
-            raise PikPakError('没有网盘临时目录 ID，停止转存')
+        """Journal the directory snapshot before POST and reconcile before replay."""
         workspace = self.workspace_id
-        workspace_before = {item['id'] for item in self.client.list_folder(workspace)}
-        made = self.client.restore(job['share_id'], token, [node['id']], workspace)
-        record['restore_task_id'] = made.get('restore_task_id')
-        status = str(made.get('restore_status') or '')
-        if 'FAIL' in status.upper() or 'ERROR' in status.upper():
-            raise PikPakError(f'转存被拒: {status} {json.dumps(made, ensure_ascii=False)[:200]}')
+        if not workspace:
+            raise PikPakError('没有网盘临时目录 ID，停止转存')
+        pending = record.get('pending_restore')
+        if pending and (pending['account'] != self.account_id or pending['folder'] != workspace):
+            # A different account has its own workspace and cannot use this copy.
+            pending = None
+        if pending and (pending['size'], pending['hash']) != (node['size'], node.get('hash')):
+            raise RestoreOutcomeUnknown('分享内容已变，无法自动识别上次转存，请检查云端副本')
+        if not pending:
+            pending = dict(account=self.account_id, folder=workspace,
+                           size=node['size'], hash=node.get('hash'),
+                           before=[item['id'] for item in self.client.list_folder(workspace)],
+                           deadline=time.time() + POLL_TIMEOUT)
+            record['pending_restore'] = pending
+            record.pop('restore_task_id', None)
+            self.state.save()
+            try:
+                made = self.client.restore(job['share_id'], token, [node['id']], workspace)
+                status = str(made.get('restore_status') or '').upper()
+                if 'FAIL' in status or 'ERROR' in status:
+                    raise PikPakError(f'转存被拒: {status} {json.dumps(made, ensure_ascii=False)[:200]}')
+            except PikPakError as error:
+                if error.replay_safe and not self.stop():
+                    record.pop('pending_restore')
+                    self.state.save()
+                raise
+            record['restore_task_id'] = made.get('restore_task_id')
+            self.state.save()
+        else:
+            self.log('继续检查上次转存结果，暂不重复转存')
+        workspace_before = set(pending['before'])
 
         def candidates():
             return [item for item in self.client.list_folder(workspace)
@@ -261,22 +279,23 @@ class Pipeline:
                     and (not node.get('hash') or not item.get('hash')
                          or item['hash'].upper() == node['hash'].upper())]
 
-        deadline = time.time() + POLL_TIMEOUT
+        deadline = pending['deadline']
         while True:
             if self.stop():
                 raise PikPakError('已中断（云端副本与本地进度已保留）')
             fresh = candidates()
             if len(fresh) > 1:
-                raise PikPakError('临时目录出现多个同大小的新文件，无法确认转存副本')
+                raise RestoreOutcomeUnknown('临时目录出现多个匹配项，无法确认转存副本')
             if fresh:
                 restored = fresh[0]['id']
                 self.created.add(restored)
+                record.pop('pending_restore')
                 record['restored_id'] = restored
                 record['account_id'] = self.account_id
                 self.state.save()
                 return restored
             if time.time() > deadline:
-                raise PikPakError(f'转存后 {POLL_TIMEOUT // 60} 分钟内没看到新文件')
+                raise RestoreOutcomeUnknown('未找到上次转存的副本，请检查 Pack From Shared')
             time.sleep(POLL_INTERVAL)
 
     def wait_ready(self, file_id, expect_size):
@@ -593,6 +612,13 @@ class Pipeline:
         if not self.workspace_id:
             return False
         items = self.client.list_folder(self.workspace_id)
+        # Startup cleanup (including -y) must not remove an unclaimed result.
+        for record in self.state.data['files'].values():
+            pending = record.get('pending_restore')
+            if (pending and pending['account'] == self.account_id
+                    and pending['folder'] == self.workspace_id):
+                known = set(pending['before'])
+                items = [item for item in items if item['id'] in known]
         if not items:
             return False
         owned = {rec['restored_id'] for rec in self.state.data['files'].values()
@@ -731,7 +757,9 @@ class Pipeline:
             return 'skip'
         space = self.space()
         needed = node['size'] + SPACE_HEADROOM
-        resumed = self._reusable_copy(record, node)
+        pending = record.get('pending_restore')
+        resumed = (pending and pending['account'] == self.account_id
+                   and pending['folder'] == self.workspace_id) or self._reusable_copy(record, node)
         if not resumed and space['limit'] and space['free'] < needed:
             self.log(f'云盘空间不足：转存 {human(node["size"])} 需要约 {human(needed)}，'
                      f'可用 {human(space["free"])}', 'warn')
