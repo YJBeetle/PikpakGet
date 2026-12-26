@@ -43,8 +43,21 @@ class TestProgress(unittest.TestCase):
             self.assertEqual(output.getvalue().count('下载 ['), 2)
             self.assertNotIn('\r', output.getvalue())
             self.assertIn('75.0%', output.getvalue())
+            self.assertIn('16.7B/s', output.getvalue())
             with open(path) as handle:
                 self.assertIn('75.0%', handle.read())
+
+    def test_redirected_display_uses_recent_samples_even_between_log_lines(self):
+        log = mock.Mock(is_terminal=False)
+        with mock.patch('pikpakget.progress.time.monotonic', return_value=100) as clock:
+            progress = TransferProgress(log, 10000)
+            progress.render(True)
+            for second in range(1, 31):
+                clock.return_value = 100 + second
+                progress.update(100 * max(second - 25, 0))
+                progress.render()
+        self.assertEqual(log.transfer.call_count, 2)
+        self.assertIn('100.0B/s', log.transfer.call_args.args[0])
 
     def test_normal_log_clears_terminal_bar_and_file_has_no_escape_codes(self):
         output = io.StringIO()

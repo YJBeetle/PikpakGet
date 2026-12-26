@@ -597,18 +597,19 @@ class Pipeline:
         """Remove copies we created. Anything not ours is left alone, always."""
         mine = [item for item in ids if item and item in self.created]
         if not mine or self.args.no_delete:
-            return
+            return False
         before = self.space()['usage'] if not self.stop() else None
         eligible = [item for item in mine if self._pack_file(item)]
         if not eligible:
             self.log('无法确认副本仍在 Pack From Shared，跳过删除', 'warn')
-            return
+            return False
         mine = eligible
         self.log('清理云端：正在删除已下载的副本', 'debug')
         self.client.cleanup(mine)
         self.created.difference_update(mine)
         if not self.stop():
             self.wait_space_freed(size, before)
+        return True
 
     def reclaim_workspace(self, needed):
         """Ask before deleting anything, and touch only Pack From Shared."""
@@ -826,7 +827,7 @@ class Pipeline:
             record.update({'state': 'downloaded', 'local': local,
                            'seconds': round(time.time() - started, 1)})
             self.state.save()
-            self.forget([restored], node['size'])
+            cleaned = self.forget([restored], node['size'])
             record['state'] = 'done'
             record['error'] = None
             # a good copy is in place, so the bytes we could not vouch for are now
@@ -846,8 +847,9 @@ class Pipeline:
             piece = record.get('hash_piece')
             if piece:
                 detail += f'，{piece >> 10} KiB 分片核对'
-            self.log(f'    完成（{int(secs) // 60}分{int(secs) % 60:02d}秒{detail}），'
-                     '云端已清理')
+            cleanup = ('云端已清理' if cleaned else
+                       '云端副本已保留' if self.args.no_delete else '已跳过云端清理')
+            self.log(f'    完成（{int(secs) // 60}分{int(secs) % 60:02d}秒{detail}），{cleanup}')
         except (PikPakError, OSError) as error:
             if isinstance(error, MutationOutcomeUnknown):
                 record['attempts'] = max(record['attempts'] - 1, 0)

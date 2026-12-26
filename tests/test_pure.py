@@ -469,6 +469,14 @@ class TestVerifyCache(RunLinkHarness):
 
 
 class TestNetworkBudget(RunLinkHarness):
+    def test_no_delete_never_reports_cloud_cleanup(self):
+        messages = []
+        self.pipeline.log = lambda message, *args: messages.append(message)
+        self.pipeline.args.no_delete = True
+        self.assertEqual(self.run_one()[0], 'ok')
+        self.assertTrue(any('云端副本已保留' in m for m in messages))
+        self.assertFalse(any('云端已清理' in m for m in messages))
+
     def test_short_download_retains_partial_and_attempt_budget(self):
         def short_stream(url, target, expected=0, resume=0, **kwargs):
             with open(target, 'wb') as handle:
