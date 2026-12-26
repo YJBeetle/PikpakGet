@@ -89,7 +89,7 @@ See `python3 -m pikpakget --help` for all options.
 
 Use `--file 'folder/movie.mp4'` for an exact path relative to the linked folder. Matching is case-sensitive. Quote patterns to prevent shell expansion. `*` matches any number of characters and `?` matches one. Neither crosses `/`. Brackets are literal.
 
-Preview matches with `--file '189*' --dry-run`. Remove `--dry-run` to download all matches. Each link is matched independently and reports an error if nothing matches. Omit `--file` later to resume the full share.
+Preview matches with `--file '189*' --dry-run`. Remove `--dry-run` to download all matches. Each link is matched independently. Missing matches, duplicate paths and truncated listings are errors. If a selected file exceeds cloud capacity, the command exits with a nonzero status even if other matches downloaded successfully. Omit `--file` later to resume the full share.
 
 `--skip-ext` applies at listing time: `--dry-run`, `--inventory`, `--verify` audits, and downloads all plan against the filtered list. Skipped files use no `--max-files` slot and do not keep a link unfinished. Existing local files with a skipped extension are left untouched.
 

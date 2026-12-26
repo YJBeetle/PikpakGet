@@ -4,14 +4,17 @@ Changes since each release are listed here. Before 1.0, command and state format
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-26
+
+- Select files with `--file 'folder/189*.mp4'`. Use `--dry-run` to preview matches. A missing match, ambiguous path, truncated listing or selected file over quota causes a nonzero exit.
+- Report the reason for a filename conflict and the full name of the preserved file. Size mismatches include both byte counts.
+- Require matching source hashes before resuming a partial file across accounts.
+- Move catalogue selection, journal persistence, logging and reports into dedicated modules.
 - Separate network recovery from catalogue passes. Stop after three consecutive temporary failures without progress. Completing a file or retaining more bytes in a partial download resets the counter.
 - Default `--repeat` to 1; explicit 0 now means unlimited catalogue passes, with completion and permanent zero-progress stopping guards. The old 0-as-one-pass behavior is removed.
-
 - Centralize transient-error classification, bounded request retries and interruptible waits across authentication, shield tokens, APIs and transfers. Nested exhaustion no longer multiplies retry budgets, and ambiguous cloud writes are never blindly replayed.
 - Recover temporary failures during setup, listing, transfer or cleanup even with zero completed files. Preserve partial downloads and cloud copies; keep disk errors, credential rejection, permanent share failures and downstream caps separate.
-
 - Show local account usage and recorded traffic cooldowns in `--accounts`, including remaining duration and retry time, without contacting PikPak or changing account lock files.
-
 - Default the cloud cleanup prompt to `[Y/n]`: Enter confirms deletion of all listed `Pack From Shared` items. `-y/--yes` now confirms the same full cleanup, including items with unknown ownership. Noninteractive runs without `-y` still keep the contents.
 
 ## 0.2.0 — 2026-11-16
