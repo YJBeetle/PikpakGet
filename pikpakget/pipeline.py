@@ -496,8 +496,11 @@ class Pipeline:
         reusing the last verification while source hash, size and mtime all agree."""
         if os.path.islink(path) or size_on_disk(path) != node['size']:
             return False
-        if not getattr(self.args, 'verify', False):
+        changed = (record or {}).get('verify_changed_source')
+        if not changed and not getattr(self.args, 'verify', False):
             return True
+        if changed and not node.get('hash'):
+            return False
         expected = node.get('hash')
         if not expected:
             self.log(f'云端未提供 hash，按路径和大小确认：{node["path"][:70]}', 'warn')
@@ -732,12 +735,17 @@ class Pipeline:
             record['verified_mtime'] = None
         previous_hash = record.get('source_hash')
         changed_source = bool(previous_hash and node.get('hash')
-                              and previous_hash != node['hash'])
+                              and previous_hash.upper() != node['hash'].upper())
         changed_account_without_hash = bool(
             self.account_id and record.get('account_id')
             and record['account_id'] != self.account_id
             and (not previous_hash or not node.get('hash')))
-        if changed_source or changed_account_without_hash:
+        if changed_source:
+            record['verify_changed_source'] = True
+            self.created.discard(record.get('restored_id'))
+            record['restored_id'] = None
+        if changed_source or changed_account_without_hash or (record.get('size') and
+                                                             record['size'] != node['size']):
             # Range-resuming bytes from an unidentified source can produce a
             # right-sized splice of two different files.
             discard_partial(partial_path(self.args.state_dir, record))
@@ -814,6 +822,7 @@ class Pipeline:
                 self.files_done += 1          # bytes landed; the verdict is separate
                 self.state.save()
                 return None
+            record.pop('verify_changed_source', None)
             record.update({'state': 'downloaded', 'local': local,
                            'seconds': round(time.time() - started, 1)})
             self.state.save()
@@ -977,6 +986,7 @@ class Pipeline:
                 record['attempts'] = 0
                 record['local'] = record.get('home') or record.get('local')
             if self.existing_matches(planned_local, node, record):
+                record.pop('verify_changed_source', None)
                 adopted += 1
                 if record['state'] == 'done':
                     continue

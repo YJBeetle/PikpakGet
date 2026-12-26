@@ -713,6 +713,30 @@ class TestExistingFileRecognition(RunLinkHarness):
         with open(path, 'rb') as handle:
             self.assertEqual(handle.read(), b'a' * 1024)
 
+    def test_changed_source_requires_hash_even_after_interrupted_check(self):
+        job, path = self.existing(b'a' * 100, fold(bytes(100), 1 << 20))
+        record = self.pipeline.state.file('SHAREFILE1', job['url'])
+        record.update(state='done', local=path, size=100, source_hash=fold(b'a' * 100, 1 << 20))
+        node = self.pipeline.inventory(job)['files'][0]
+        self.pipeline._prepare_record(node, record, path, True)
+        self.pipeline.state.save()
+        self.module.download_stream = self.fake_stream
+        self.assertEqual(self.pipeline.run_link(job), 'ok')
+        self.assertEqual(len(self.downloads), 1)
+        self.assertNotIn('verify_changed_source', record)
+        with open(path, 'rb') as handle:
+            self.assertEqual(handle.read(), bytes(100))
+        self.assertTrue(any('.conflict-' in name for name in os.listdir(os.path.dirname(path))))
+
+    def test_changed_hash_matches_existing_content_without_transfer(self):
+        job, path = self.existing(b'a' * 100, fold(b'a' * 100, 1 << 20))
+        record = self.pipeline.state.file('SHAREFILE1', job['url'])
+        record.update(state='done', local=path, size=100, source_hash='OLD')
+        self.assertEqual(self.pipeline.run_link(job), 'ok')
+        self.assertEqual(record['verified_hash'], record['source_hash'])
+        self.assertNotIn('verify_changed_source', record)
+        self.assertFalse(self.downloads)
+
     def test_verify_redownloads_same_size_wrong_content_and_preserves_old_bytes(self):
         job, path = self.existing(b'a' * 1024, fold(bytes(1024), 1 << 20))
         self.pipeline.args.verify = True
