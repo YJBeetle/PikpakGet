@@ -198,26 +198,42 @@ class Pipeline:
         return select_files(walked, self.skip_ext, self.file_pattern)
 
     # ------------------------------------------------------------- one file step
-    def reuse_or_restore(self, job, node, record, token):
-        """Reuse an interrupted run's cloud copy only if it is provably the right
-        file; otherwise drop it and restore again."""
+    def _pack_file(self, file_id):
+        """Only a confirmed current child is eligible for reuse or deletion."""
+        if not self.workspace_id:
+            return None
+        try:
+            info = self.client.file(file_id)
+        except PikPakError as error:
+            if error.status == 404:
+                return None
+            raise
+        if (info.get('kind') == 'drive#file' and not info.get('trashed')
+                and info.get('parent_id') == self.workspace_id
+                and info.get('id', file_id) == file_id):
+            return info
+        return None
+
+    def _reusable_copy(self, record, node):
         restored = record.get('restored_id')
-        if self.account_id and record.get('account_id') != self.account_id:
-            restored = None
-            record['restored_id'] = None
-        if restored:
-            try:
-                info = self.client.file(restored)
-                exact = (info.get('kind') == 'drive#file'
-                         and int(info.get('size') or 0) == node['size']
-                         and not info.get('trashed'))
-            except PikPakError:
-                exact = False
-            if exact:
-                self.created.add(restored)
+        if not restored:
+            return None
+        if record.get('account_id') == self.account_id:
+            info = self._pack_file(restored)
+            if (info and int(info.get('size') or 0) == node['size']
+                    and (not node.get('hash') or not info.get('hash')
+                         or node['hash'].upper() == info['hash'].upper())):
                 return restored
-            self.forget([restored], node['size'])
-            record['restored_id'] = None
+            self.created.discard(restored)
+        record['restored_id'] = None
+        self.state.save()
+        return None
+
+    def reuse_or_restore(self, job, node, record, token):
+        restored = self._reusable_copy(record, node)
+        if restored:
+            self.created.add(restored)
+            return restored
         return self.restore_one(job, node, record, token)
 
     def restore_one(self, job, node, record, token):
@@ -561,6 +577,11 @@ class Pipeline:
         if not mine or self.args.no_delete:
             return
         before = self.space()['usage'] if not self.stop() else None
+        eligible = [item for item in mine if self._pack_file(item)]
+        if not eligible:
+            self.log('无法确认副本仍在 Pack From Shared，跳过删除', 'warn')
+            return
+        mine = eligible
         self.log('清理云端：正在删除已下载的副本', 'debug')
         self.client.cleanup(mine)
         self.created.difference_update(mine)
@@ -584,6 +605,10 @@ class Pipeline:
                 return False
         ids = [item['id'] for item in items]
         before = self.space()['usage']
+        current = {item['id'] for item in self.client.list_folder(self.workspace_id)}
+        ids = [item for item in ids if item in current]
+        if not ids:
+            return self.space()['free'] >= needed
         self.client.cleanup(ids)
         self.created.difference_update(ids)
         for rec in self.state.data['files'].values():
@@ -706,16 +731,7 @@ class Pipeline:
             return 'skip'
         space = self.space()
         needed = node['size'] + SPACE_HEADROOM
-        resumed = False
-        if record.get('restored_id') and record.get('account_id') == self.account_id:
-            try:
-                cloud_file = self.client.file(record['restored_id'])
-                resumed = (cloud_file.get('kind') == 'drive#file'
-                           and int(cloud_file.get('size') or 0) == node['size']
-                           and not cloud_file.get('trashed'))
-            except PikPakError as error:
-                if error.transient:
-                    raise
+        resumed = self._reusable_copy(record, node)
         if not resumed and space['limit'] and space['free'] < needed:
             self.log(f'云盘空间不足：转存 {human(node["size"])} 需要约 {human(needed)}，'
                      f'可用 {human(space["free"])}', 'warn')
@@ -750,6 +766,7 @@ class Pipeline:
         return 'ready'
 
     def _transfer_file(self, job, node, record, link, token, planned_local):
+        restored = None
         partial_before = None
         try:
             started = time.time()
@@ -836,7 +853,8 @@ class Pipeline:
             self.state.save()
             self.log(f'    失败（{record["state"]}）: {error}', 'warn')
             try:
-                self.forget([record.get('restored_id')], node['size'])
+                if restored:
+                    self.forget([restored], node['size'])
             except PikPakError as cleanup_error:      # keep the reason, not the noise
                 self.log(f'    云端清理也没成功，稍后重试: {cleanup_error}', 'warn')
             if self.note_throttle(error):

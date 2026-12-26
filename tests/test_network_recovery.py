@@ -76,7 +76,7 @@ class TestTaskNetworkRecovery(unittest.TestCase):
         self.pipeline.client.list_folder = lambda folder: []
         self.pipeline.reuse_or_restore = mock.Mock(return_value='copy')
         self.pipeline.wait_ready = lambda *args: None
-        self.pipeline.client.file = lambda file_id: {'kind': 'drive#file', 'size': len(PAYLOAD),
+        self.pipeline.client.file = lambda file_id: {'kind': 'drive#file', 'parent_id': 'pack', 'size': len(PAYLOAD),
                                                      'hash': None, 'trashed': False}
         self.pipeline.client.download_url = lambda file_id: (self.url, {})
         self.pipeline.created.add('copy')
@@ -317,7 +317,7 @@ class TestTaskNetworkRecovery(unittest.TestCase):
         record.update({'restored_id': 'copy', 'account_id': 'account'})
         self.pipeline.client.file = mock.Mock(side_effect=[
             PikPakError('TLS EOF', network=True),
-            {'kind': 'drive#file', 'size': len(PAYLOAD), 'trashed': False}])
+            self.pipeline.client.file('copy'), self.pipeline.client.file('copy')])
         with mock.patch('pikpakget.pipeline.LOCAL_HEADROOM', 0):
             self.assertEqual(self.pipeline.run([self.job]), 0)
         self.assertEqual(requests, [0])

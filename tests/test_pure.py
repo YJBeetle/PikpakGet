@@ -2034,6 +2034,8 @@ class TestStopBetweenFiles(RunLinkHarness):
         self.halt = True
         self.pipeline.args.no_delete = False
         self.pipeline.created.add('CLOUD')
+        self.pipeline.workspace_id = 'pack'
+        self.pipeline.client.file = lambda fid: {'parent_id': 'pack', 'kind': 'drive#file'}
         cleaned = []
         self.pipeline.client.cleanup = lambda ids: cleaned.extend(ids)
         self.pipeline.space = lambda: self.fail('stop must skip quota read')
