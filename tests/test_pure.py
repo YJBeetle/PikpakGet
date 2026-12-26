@@ -11,8 +11,10 @@ import unittest
 import argparse
 
 from pikpakget.api import captcha_sign, parse_share_url, share_root_id
-from pikpakget.pipeline import (AUTH_STOP, State, human, load_folder_map,
-                                parse_skip_ext, read_links, safe_name)
+from pikpakget.catalogue import load_folder_map, parse_skip_ext, read_links, safe_name
+from pikpakget.output import human
+from pikpakget.pipeline import AUTH_STOP
+from pikpakget.state import State
 from pikpakget.stream import plan_segments
 
 # The login, the device id and config.json are anchored in the account directory,
@@ -869,7 +871,6 @@ class TestPipelineStartup(unittest.TestCase):
     initialised after the loop reading it, which no fixture had ever covered."""
 
     def make_state(self, dirpath, local):
-        from pikpakget.pipeline import State
         state_dir = os.path.join(dirpath, '.state')
         os.makedirs(state_dir)
         state = State(os.path.join(state_dir, 'state.json'))
@@ -1298,6 +1299,9 @@ class TestDoctor(RunLinkHarness):
 
     def stub_client(self, **overrides):
         import types
+        from pikpakget import reports
+        self.addCleanup(setattr, reports, 'shutil', reports.shutil)
+        reports.shutil = self.module.shutil
         session = types.SimpleNamespace(access_token='a' * 40, user_id='USER',
                                         data={'refresh_token': 'r'},
                                         expires_in=lambda: 3600.0)
@@ -1337,12 +1341,8 @@ class TestDoctor(RunLinkHarness):
         self.assertIn('没有可用会话', output)
 
     def test_a_missing_curl_blocks_segmentation(self):
-        import types
         self.stub_client()
-        real_shutil = self.module.shutil
-        self.addCleanup(setattr, self.module, 'shutil', real_shutil)
-        self.module.shutil = types.SimpleNamespace(which=lambda name: None,
-                                                   disk_usage=real_shutil.disk_usage)
+        self.module.shutil.which = lambda name: None
         self.pipeline.args.connections = 4
         code, output = self.run_doctor()
         self.assertEqual(code, 1)
@@ -1654,7 +1654,6 @@ class TestLinkIdentity(unittest.TestCase):
         return handle.name
 
     def test_same_share_into_two_folders_yields_two_jobs(self):
-        from pikpakget.pipeline import read_links
         url = 'https://mypikpak.com/s/EXAMPLEID1111111111'
         jobs, problems = read_links(self.write(f'{url}\tSeriesA\n{url}\tSeriesB\n'))
         self.assertEqual(problems, [])
@@ -2770,7 +2769,7 @@ class TestState(unittest.TestCase):
         self.assertEqual(reloaded.data['links'], {})
 
     def test_series_paths_are_relative_and_survive_moving_the_whole_series(self):
-        from pikpakget.pipeline import STATE_VERSION
+        from pikpakget.state import STATE_VERSION
         original = os.path.join(self.dir, 'original')
         moved = os.path.join(self.dir, 'moved')
         os.makedirs(os.path.join(original, 'sub'))

@@ -16,8 +16,9 @@ from . import __version__
 from .api import (DEFAULT_DEST, DOT_DIR_NAME, Client, PikPakError,
                  account_dir)
 from .accounts import Accounts
-from .pipeline import (DEFAULT_LINK_FOLDER, Log, Pipeline, human, load_folder_map,
-                       parse_link_line, read_links)
+from .catalogue import DEFAULT_LINK_FOLDER, load_folder_map, parse_link_line, read_links
+from .output import Log, human
+from .pipeline import Pipeline
 
 try:
     import fcntl

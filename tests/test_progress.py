@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from pikpakget.pipeline import Log
+from pikpakget.output import Log
 from pikpakget.progress import TransferProgress
 from pikpakget.stream import download_segments, plan_segments
 
@@ -101,7 +101,7 @@ class TestProgress(unittest.TestCase):
             log.is_terminal = True
             for stamp, message in ((1000, '下载 10%'), (1100, '下载 20%'),
                                    (1400, '下载 30%')):
-                with mock.patch('pikpakget.pipeline.time.monotonic', return_value=stamp):
+                with mock.patch('pikpakget.output.time.monotonic', return_value=stamp):
                     log.transfer(message)
             log.close()
             with open(path) as handle:

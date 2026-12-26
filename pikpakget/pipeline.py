@@ -8,23 +8,18 @@ the plan written to disk before every side effect, which is what makes an
 interrupted run resumable and a re-run harmless.
 """
 import collections
-import csv
-import fnmatch
 import json
 import os
-import re
 import shutil
-import sys
 import tempfile
 import time
-import threading
-import unicodedata
 
+from . import reports
+from .api import Client, PikPakError, TrafficCapped, account_dir
+from .catalogue import parse_skip_ext, safe_name, select_files
+from .output import Log, human
 from .progress import TransferProgress
-
-from .api import (CLOUD_FOLDER_NAME, DOT_DIR_NAME, Client, PikPakError,
-                 TrafficCapped, account_dir,
-                 parse_share_url, share_root_id)
+from .state import State, file_key, job_key
 from .stream import (PIECE_SIZES, SegmentRefused, download_segments, download_stream,
                      verify_content)
 from .errors import MutationOutcomeUnknown
@@ -35,62 +30,10 @@ SPACE_HEADROOM = 400_000_000          # keep this much cloud space free
 LOCAL_HEADROOM = 20_000_000_000       # ... and this much on the target volume
 POLL_INTERVAL = 4
 POLL_TIMEOUT = 1800
-LOG_PROGRESS_INTERVAL = 300           # plain progress line into the log file, terminal mode
 MAX_ATTEMPTS = 3
 QUARANTINE_SUFFIX = '.unverified'     # bytes we keep but cannot vouch for
 THROTTLE_STOP = 3                     # consecutive refusals before giving up
 AUTH_STOP = 3                         # ... and consecutive 401/403s before blaming the session
-
-STATE_VERSION = 5
-LOCAL_PATH_FIELDS = ('local', 'home', 'quarantined')
-
-
-def job_key(job):
-    """Each series owns its journal, so a share URL identifies a link within it."""
-    return job['url']
-
-
-def file_key(link_key, file_id):
-    return f'{link_key}\t{file_id}'
-
-
-def human(nbytes):
-    """Binary units, labelled as such.
-
-    PikPak's own quota is 6442450944 bytes, i.e. exactly 6 GiB, so reporting the
-    same number as "6 GB" understates it by 7% and makes two tools' figures refuse
-    to reconcile."""
-    value, unit = float(nbytes), 'B'
-    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'):
-        if abs(value) < 1024 or unit == 'PiB':
-            return f'{value:.1f}{unit}'
-        value /= 1024
-
-
-def disk_free(path):
-    """Bytes free on the volume that would hold `path`, which need not exist yet.
-
-    statvfs on a missing directory raises FileNotFoundError, and a read-only command
-    like `--status` must not create `--dest` just to measure it — a fresh machine that
-    has never downloaded anything is the normal case there."""
-    probe = os.path.abspath(path)
-    while not os.path.exists(probe):
-        parent = os.path.dirname(probe)
-        if parent == probe:                       # climbed to a root with nothing above
-            return None
-        probe = parent
-    try:
-        return shutil.disk_usage(probe).free
-    except OSError:
-        return None
-
-
-def _clip_bytes(text, limit):
-    """Cut a string to at most `limit` UTF-8 bytes without splitting a character."""
-    encoded = text.encode('utf-8')
-    if len(encoded) <= limit:
-        return text
-    return encoded[:limit].decode('utf-8', 'ignore')
 
 
 def size_on_disk(path):
@@ -104,298 +47,6 @@ def size_on_disk(path):
         return os.path.getsize(path) if os.path.isfile(path) else None
     except OSError:
         return None
-
-
-def safe_name(name, limit=200):
-    """Turn a remote file or folder name into one safe local path component,
-    without tripping over NAME_MAX or path separators coming from the server."""
-    text = re.sub(r'[/\x00]', '_', str(name)).strip()
-    text = re.sub(r'\s+', ' ', text).strip()
-    # only a name that *is* '.' or '..' names another directory; once separators are
-    # flattened a pair of dots inside a title is just two dots, and rewriting those
-    # mangled filenames for protection nobody needed
-    if text in ('.', '..'):
-        text = '_' + text
-    # a series keeps its journal in <dest>/<series>/.pikpakget, so a share folder or file that
-    # arrives with exactly that name would otherwise be written into (or over) it
-    if text == DOT_DIR_NAME:
-        text = '_' + text
-    text = text.strip(' ')
-    if len(text.encode('utf-8')) > limit:
-        stem, dot, ext = text.rpartition('.')
-        keep = max(limit - len(ext.encode('utf-8')) - 9, 8)
-        if dot:
-            text = f'{_clip_bytes(stem, keep)}….{ext}'
-        else:
-            text = _clip_bytes(text, limit - 3) + '…'
-    return text or 'untitled'
-
-
-def load_folder_map(path):
-    """Optional `url,folder` mapping (CSV or TSV) used when the links file has no
-    second column. The header line is skipped if it is not a link."""
-    mapping = {}
-    if not path:
-        return mapping
-    try:
-        with open(path, encoding='utf-8-sig', newline='') as handle:
-            sample = handle.read(4096)
-            handle.seek(0)
-            first_line = next((line for line in sample.splitlines() if line.strip()), '')
-            delimiter = '\t' if '\t' in first_line else ','
-            for row in csv.reader(handle, delimiter=delimiter):
-                if len(row) < 2 or '://' not in row[0]:
-                    continue
-                try:
-                    share_id, _ = parse_share_url(row[0])
-                except ValueError:
-                    continue
-                mapping[share_id] = row[1].strip()
-    except OSError as error:
-        raise PikPakError(f'映射文件读不了：{path}（{error}）') from error
-    if not mapping:
-        raise PikPakError(f'映射文件没有可用的 url,folder 记录：{path}')
-    return mapping
-
-
-DEFAULT_LINK_FOLDER = '未分组'      # direct URLs have no input file name to fall back to
-
-
-def parse_link_line(line, folder_map, default_folder):
-    """One share link line, optionally "<url>\\t<folder>". Returns (job, problem);
-    blank and comment lines yield (None, None)."""
-    line = line.rstrip('\n').strip()
-    if not line or line.startswith('#'):
-        return None, None
-    override = ''
-    if '\t' in line:
-        line, override = (part.strip() for part in line.split('\t', 1))
-    try:
-        share_id, pass_code = parse_share_url(line)
-    except ValueError as error:
-        return None, str(error)
-    folder = override or folder_map.get(share_id) or default_folder
-    job = {'url': line.split('?')[0].rstrip('/'), 'share_id': share_id,
-           'pass_code': pass_code, 'folder': safe_name(folder),
-           'root_id': share_root_id(line), 'order': 0}
-    job['key'] = job_key(job)
-    return job, None
-
-
-def read_links(path, folder_map=None, default_folder=None):
-    """Parse the ordered job list: one share link per line, optionally followed by
-    a tab and the destination folder name. Returns (jobs, problems)."""
-    folder_map = folder_map or {}
-    default_folder = default_folder or os.path.splitext(os.path.basename(path))[0]
-    jobs, problems = [], []
-    with open(path, encoding='utf-8') as handle:
-        for number, raw in enumerate(handle, 1):
-            job, problem = parse_link_line(raw, folder_map, default_folder)
-            if problem:
-                problems.append(f'{path}:{number}: {problem}')
-            if job:
-                job['order'] = len(jobs) + 1
-                jobs.append(job)
-    return jobs, problems
-
-
-def parse_skip_ext(text):
-    """`--skip-ext txt,.NFO` -> {'txt', 'nfo'}: leading dots and letter case are
-    typing habits, not part of the match."""
-    exts = set()
-    for part in (text or '').split(','):
-        ext = part.strip().lstrip('.').casefold()
-        if ext:
-            exts.add(ext)
-    return frozenset(exts)
-
-
-class Log:
-    def __init__(self, path=None, quiet=False, verbose=False):
-        self.quiet = quiet
-        self.verbose = verbose
-        self.handle = None
-        self.is_terminal = sys.stdout.isatty()
-        self._transfer_visible = False
-        self._last_sparse = 0.0
-        self._output_lock = threading.RLock()
-        if path:
-            os.makedirs(os.path.dirname(path) or '.', mode=0o700, exist_ok=True)
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            os.fchmod(descriptor, 0o600)
-            self.handle = os.fdopen(descriptor, 'a', encoding='utf-8')
-
-    def close(self):
-        # idempotent: main closes the log it opened on every exit path, while a
-        # library caller keeps writing to the one it built itself
-        handle, self.handle = self.handle, None
-        if handle:
-            handle.close()
-
-    def __call__(self, message, level='info'):
-        with self._output_lock:
-            self.clear_transfer()
-            self._write(message, level)
-
-    def clear_transfer(self):
-        with self._output_lock:
-            if self._transfer_visible:
-                print('\r\033[2K', end='', flush=True)
-                self._transfer_visible = False
-
-    def transfer(self, message):
-        if self.quiet:
-            return
-        with self._output_lock:
-            if self.is_terminal:
-                # Keep the line within the terminal width, avoiding wrapped remnants.
-                try:
-                    width = os.get_terminal_size(sys.stdout.fileno()).columns
-                except (OSError, ValueError):
-                    width = 100
-                visible, used = [], 0
-                for char in message:
-                    used += 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
-                    if used >= width:
-                        break
-                    visible.append(char)
-                print('\r\033[2K' + ''.join(visible), end='', flush=True)
-                self._transfer_visible = True
-                now = time.monotonic()
-                if now - self._last_sparse >= LOG_PROGRESS_INTERVAL:
-                    self._last_sparse = now
-                    self._file_line(message)
-            else:
-                self._write(message)
-
-    def _file_line(self, message, level='info'):
-        if self.handle:
-            self.handle.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} '
-                              f'{level.upper()[:4]} {message}\n')
-            self.handle.flush()
-
-    def _write(self, message, level='info'):
-        stamp = time.strftime('%H:%M:%S')
-        if level == 'debug' and not self.verbose:
-            return
-        # --quiet still surfaces warnings, otherwise a stalled run looks healthy
-        if not (self.quiet and level not in ('warn', 'error')):
-            print(f'{stamp} {level.upper()[:4]} {message}', flush=True)
-        self._file_line(message, level)
-
-
-class State:
-    """`state.json` holds the plan and per-file progress. Written atomically, and
-    a file that cannot be parsed is moved aside rather than silently ignored."""
-
-    def __init__(self, path, root=None, read_only=False):
-        self.path = path
-        self.root = os.path.abspath(root) if root else None
-        self.data = {'version': STATE_VERSION, 'updated': None, 'links': {}, 'files': {}}
-        if path and os.path.exists(path):
-            try:
-                with open(path, encoding='utf-8') as handle:
-                    loaded = json.load(handle)
-            except (ValueError, OSError) as error:
-                if read_only:
-                    raise PikPakError(f'状态文件读不了：{path}（{error}）') from error
-                backup = f'{path}.corrupt-{time.strftime("%Y%m%d-%H%M%S")}'
-                descriptor = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with open(path, 'rb') as source, os.fdopen(descriptor, 'wb') as target:
-                    os.fchmod(target.fileno(), 0o600)
-                    shutil.copyfileobj(source, target)
-                # stderr, so it cannot pollute a machine-read progress listing
-                print(f'状态文件无法解析（{error}），已备份到 {backup}，本次从头规划',
-                      file=sys.stderr)
-            else:
-                if not isinstance(loaded, dict) or loaded.get('version') != STATE_VERSION:
-                    raise PikPakError(f'状态版本不受支持：{path}；请自行移走旧文件后重跑')
-                if not isinstance(loaded.get('links'), dict) or not isinstance(loaded.get('files'), dict):
-                    raise PikPakError(f'状态结构不完整：{path}；请先检查文件')
-                if self.root:
-                    for record in loaded['files'].values():
-                        for field in LOCAL_PATH_FIELDS:
-                            record[field] = self._absolute(record.get(field))
-                self.data = loaded
-
-    def _absolute(self, value):
-        if value is None:
-            return None
-        if not isinstance(value, str) or os.path.isabs(value):
-            raise PikPakError(f'进度文件包含非相对路径：{self.path}')
-        path = os.path.abspath(os.path.join(self.root, value))
-        if os.path.commonpath((self.root, path)) != self.root:
-            raise PikPakError(f'进度文件路径超出系列目录：{self.path}')
-        return path
-
-    def _relative(self, value):
-        if value is None:
-            return None
-        path = os.path.abspath(value)
-        if os.path.commonpath((self.root, path)) != self.root:
-            raise PikPakError(f'本地文件路径超出系列目录：{path}')
-        return os.path.relpath(path, self.root)
-
-    def link(self, link_key):
-        return self.data['links'].setdefault(link_key, {'status': 'pending', 'attempts': 0})
-
-    def file(self, file_id, link_key=None):
-        key = file_key(link_key, file_id) if link_key is not None else file_id
-        if link_key is None and key not in self.data['files']:
-            matches = [rec for rec in self.data['files'].values()
-                       if rec.get('source_id') == file_id]
-            if len(matches) == 1:
-                return matches[0]
-        return self.data['files'].setdefault(key, {
-            'state': 'pending', 'attempts': 0, 'link_key': link_key, 'restored_id': None,
-            'source_id': file_id,
-            'local': None, 'home': None, 'quarantined': None,
-            'size': 0, 'seconds': None, 'error': None,
-            'verified_hash': None, 'verified_mtime': None})
-
-    def files_of(self, link_key):
-        return [rec for rec in self.data['files'].values() if rec.get('link_key') == link_key]
-
-    def reset_transient_failures(self):
-        """Give files that failed last time a full budget again.
-
-        `attempts` decides when a file is abandoned; accumulating it across runs
-        would let three transient hiccups anywhere in a file's life condemn it
-        permanently, after which every re-run skips it on the first glitch."""
-        for record in self.data['files'].values():
-            if record.get('state') in ('failed', 'retry'):
-                record['state'] = 'pending'
-                record['attempts'] = 0
-        for info in self.data['links'].values():
-            if info.get('status') == 'error':
-                info['status'] = 'pending'
-                info['attempts'] = 0
-
-    def save(self):
-        if self.path is None:
-            return
-        directory = os.path.dirname(self.path) or '.'
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-        self.data['updated'] = time.strftime('%Y-%m-%d %H:%M:%S')
-        serialised = self.data
-        if self.root:
-            serialised = dict(self.data)
-            serialised['files'] = {}
-            for key, record in self.data['files'].items():
-                copy = dict(record)
-                for field in LOCAL_PATH_FIELDS:
-                    copy[field] = self._relative(copy.get(field))
-                serialised['files'][key] = copy
-        descriptor, tmp = tempfile.mkstemp(prefix='.state-', dir=directory)
-        try:
-            with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
-                json.dump(serialised, handle, ensure_ascii=False, indent=1)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, self.path)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
 
 
 class Pipeline:
@@ -543,45 +194,7 @@ class Pipeline:
     def inventory(self, job):
         walked = self.client.walk_share(job['share_id'], job['pass_code'],
                                         root_id=job.get('root_id') or '')
-        files = [node for node in walked['nodes'] if not node['is_folder']]
-        skipped = 0
-        if self.skip_ext:
-            kept = []
-            for node in files:
-                if os.path.splitext(node['name'])[1].lstrip('.').casefold() in self.skip_ext:
-                    skipped += 1
-                else:
-                    kept.append(node)
-            files = kept
-        all_files = files
-        folders = [node for node in walked['nodes'] if node['is_folder']]
-        if self.file_pattern is not None:
-            if walked.get('truncated'):
-                raise PikPakError('分享清单被截断，无法完整匹配 --file')
-            # Brackets are common in filenames. Only * and ? are special.
-            pattern = self.file_pattern.replace('[', '[[]').split('/')
-            files = []
-            for node in all_files:
-                parts = node['path'].split('/')
-                if len(parts) == len(pattern) and all(
-                        fnmatch.fnmatchcase(part, glob) for part, glob in zip(parts, pattern)):
-                    files.append(node)
-            if not files:
-                raise PikPakError(f'--file 未匹配到可下载文件：{self.file_pattern}，'
-                                  '请检查相对路径和 --skip-ext')
-            if len({node['path'] for node in files}) != len(files):
-                raise PikPakError('--file 匹配到重复的相对路径，无法区分同名文件')
-            needed = {node.get('parent_id') for node in files}
-            for folder in reversed(folders):
-                if folder['id'] in needed:
-                    needed.add(folder.get('parent_id'))
-            folders = [folder for folder in folders if folder['id'] in needed]
-        return {'title': walked.get('title') or '', 'token': walked['pass_code_token'],
-                'all_files': all_files,
-                'files': files, 'total': sum(node['size'] for node in files),
-                'folders': len(folders), 'folder_nodes': folders,
-                'skipped': skipped,
-                'truncated': bool(walked.get('truncated'))}
+        return select_files(walked, self.skip_ext, self.file_pattern)
 
     # ------------------------------------------------------------- one file step
     def reuse_or_restore(self, job, node, record, token):
@@ -1072,6 +685,186 @@ class Pipeline:
                 return self._temporary_failure(job, error)
             raise
 
+    def _prepare_record(self, node, record, planned_local, recorded):
+        if not recorded:
+            self.discard_partial(planned_local)
+        if record.get('local') != planned_local and not (
+                record.get('state') == 'unverified'
+                and record.get('home') == planned_local):
+            record['state'] = 'pending'
+            record['local'] = planned_local
+            record['home'] = planned_local
+            record['quarantined'] = None
+            record['verified_hash'] = None
+            record['verified_mtime'] = None
+        previous_hash = record.get('source_hash')
+        changed_source = bool(previous_hash and node.get('hash')
+                              and previous_hash != node['hash'])
+        changed_account_without_hash = bool(
+            self.account_id and record.get('account_id')
+            and record['account_id'] != self.account_id
+            and (not previous_hash or not node.get('hash')))
+        if changed_source or changed_account_without_hash:
+            # Range-resuming bytes from an unidentified source can produce a
+            # right-sized splice of two different files.
+            home = record.get('home') or record.get('local')
+            if home:
+                self.discard_partial(home)
+            record['state'] = 'pending'
+        record['source_hash'] = node.get('hash')
+        record.update({'name': node['name'], 'size': node['size'], 'path': node['path'],
+                       'local': record.get('local') or planned_local})
+
+    def _check_capacity(self, node, record, link, position):
+        if self.quota_limit and node['size'] > self.quota_limit - SPACE_HEADROOM:
+            # restoring this would fail half-way and leave the drive full
+            record.update({'state': 'too_big',
+                           'error': f'单文件 {human(node["size"])} 超过云盘配额'})
+            self.state.save()
+            self.log(f'  [{position}] 跳过：{human(node["size"])} 超过云盘配额 '
+                     f'{node["name"][:40]}', 'warn')
+            return 'skip'
+        space = self.space()
+        needed = node['size'] + SPACE_HEADROOM
+        resumed = False
+        if record.get('restored_id') and record.get('account_id') == self.account_id:
+            try:
+                cloud_file = self.client.file(record['restored_id'])
+                resumed = (cloud_file.get('kind') == 'drive#file'
+                           and int(cloud_file.get('size') or 0) == node['size']
+                           and not cloud_file.get('trashed'))
+            except PikPakError as error:
+                if error.transient:
+                    raise
+        if not resumed and space['limit'] and space['free'] < needed:
+            self.log(f'云盘空间不足：转存 {human(node["size"])} 需要约 {human(needed)}，'
+                     f'可用 {human(space["free"])}', 'warn')
+            try:
+                reclaimed = self.reclaim_workspace(needed)
+            except PikPakError as error:
+                if error.transient:
+                    raise
+                reclaimed = False
+                self.log(f'Pack From Shared 清理失败：{error}', 'warn')
+            if not reclaimed:
+                record.update({'state': 'failed', 'error': '云盘空间不足，当前文件无法转存'})
+                link['status'] = 'partial'
+                self.state.save()
+                self.log(f'  [{position}] 失败：云盘空间不足，无法转存 '
+                         f'{node["name"][:40]}', 'error')
+                return 'skip'
+        if shutil.disk_usage(self.args.dest).free < node['size'] + LOCAL_HEADROOM:
+            self.log(f'目标盘空间不足（还差 {human(node["size"])}），停止', 'error')
+            link['status'] = 'partial'
+            self.state.save()
+            return 'blocked'
+        if self.files_done and self.args.gap:
+            if self.wait_gap(self.args.gap):
+                link['status'] = 'partial'
+                self.state.save()
+                return 'stopped'
+        if self.stop():
+            link['status'] = 'partial'
+            self.state.save()
+            return 'stopped'
+        return 'ready'
+
+    def _transfer_file(self, job, node, record, link, token, planned_local):
+        partial_before = None
+        try:
+            started = time.time()
+            record['state'] = 'restoring'
+            record['attempts'] += 1
+            self.state.save()
+            self.log('转存中：正在准备云端副本', 'debug')
+            restored = self.reuse_or_restore(job, node, record, token)
+            self.log('等待云端文件就绪', 'debug')
+            self.wait_ready(restored, node['size'])
+            if self.stop():
+                raise PikPakError('已中断（云端副本与本地进度已保留）')
+            partial_before = self.partial_bytes(planned_local)
+            local, how = self.fetch_to(restored, node, os.path.dirname(planned_local), record)
+            if how == 'unverified':
+                self.forget([restored], node['size'])
+                self.files_done += 1          # bytes landed; the verdict is separate
+                self.state.save()
+                return None
+            record.update({'state': 'downloaded', 'local': local,
+                           'seconds': round(time.time() - started, 1)})
+            self.state.save()
+            self.forget([restored], node['size'])
+            record['state'] = 'done'
+            record['error'] = None
+            # a good copy is in place, so the bytes we could not vouch for are now
+            # provably waste; drop them rather than leave a second copy forever
+            stale = record.get('quarantined')
+            if stale and os.path.exists(stale):
+                os.remove(stale)
+                self.log(f'  旧的未通过副本已清掉 {os.path.basename(stale)[:44]}')
+            record['quarantined'] = None
+            self.state.save()
+            self.files_done += 1
+            self.bytes_done += node['size']
+            self.recovery.progressed()
+            self.throttle_hits = 0      # the counter means *consecutive*
+            secs = record.get('seconds') or 0
+            detail = f'，均速 {human(node["size"] / secs)}/s' if secs else ''
+            piece = record.get('hash_piece')
+            if piece:
+                detail += f'，{piece >> 10} KiB 分片核对'
+            self.log(f'    完成（{int(secs) // 60}分{int(secs) % 60:02d}秒{detail}），'
+                     '云端已清理')
+        except (PikPakError, OSError) as error:
+            if isinstance(error, MutationOutcomeUnknown):
+                record['attempts'] = max(record['attempts'] - 1, 0)
+                record['state'] = 'retry'
+                record['error'] = str(error)[:300]
+                self.state.save()
+                self.log(f'云端写入结果未知，停止重发；下次启动检查副本：{error}', 'error')
+                return 'throttled'
+            if self.stop():
+                record['state'] = 'retry'
+                record['error'] = str(error)[:300]
+                link['status'] = 'partial'
+                self.state.save()
+                self.log('本轮已中断；本地片段和已识别的云端副本保留供续传', 'warn')
+                return 'stopped'
+            if isinstance(error, PikPakError) and error.transient:
+                partial_growth = 0
+                if record['state'] in ('downloaded', 'unverified'):
+                    # The transfer used its file slot even if cloud cleanup
+                    # failed. Later passes only need to finish that cleanup.
+                    self.files_done += 1
+                    self.bytes_done += node['size']
+                else:
+                    if partial_before is not None:
+                        partial_growth = self.partial_bytes(planned_local) - partial_before
+                    record['attempts'] = max(record['attempts'] - 1, 0)
+                    record['state'] = 'retry'
+                    self.files_left += 1
+                record['error'] = str(error)[:300]
+                return self._temporary_failure(job, error, partial_growth=partial_growth)
+            if isinstance(error, TrafficCapped):
+                # the cap is not this file's fault: hand back the attempt just
+                # spent so the next run still has the full budget for it
+                record['attempts'] = max(record['attempts'] - 1, 0)
+                record['state'] = 'pending'
+            else:
+                record['state'] = 'failed' if record['attempts'] >= MAX_ATTEMPTS else 'retry'
+            record['error'] = str(error)[:300]
+            link['status'] = 'partial'
+            self.state.save()
+            self.log(f'    失败（{record["state"]}）: {error}', 'warn')
+            try:
+                self.forget([record.get('restored_id')], node['size'])
+            except PikPakError as cleanup_error:      # keep the reason, not the noise
+                self.log(f'    云端清理也没成功，稍后重试: {cleanup_error}', 'warn')
+            if self.note_throttle(error):
+                return 'throttled'
+            if record['state'] == 'failed':
+                return None
+            return 'retry'
+
     def _run_link(self, job):
         key = job.get('key') or job_key(job)
         link = self.state.link(key)
@@ -1145,34 +938,7 @@ class Pipeline:
                 self.log(link['error'], 'error')
                 return 'error'
             planned_local = self.dest_path(node, parent_dir)
-            if not recorded:
-                self.discard_partial(planned_local)
-            if record.get('local') != planned_local and not (
-                    record.get('state') == 'unverified'
-                    and record.get('home') == planned_local):
-                record['state'] = 'pending'
-                record['local'] = planned_local
-                record['home'] = planned_local
-                record['quarantined'] = None
-                record['verified_hash'] = None
-                record['verified_mtime'] = None
-            previous_hash = record.get('source_hash')
-            changed_source = bool(previous_hash and node.get('hash')
-                                  and previous_hash != node['hash'])
-            changed_account_without_hash = bool(
-                self.account_id and record.get('account_id')
-                and record['account_id'] != self.account_id
-                and (not previous_hash or not node.get('hash')))
-            if changed_source or changed_account_without_hash:
-                # Range-resuming bytes from an unidentified source can produce a
-                # right-sized splice of two different files.
-                home = record.get('home') or record.get('local')
-                if home:
-                    self.discard_partial(home)
-                record['state'] = 'pending'
-            record['source_hash'] = node.get('hash')
-            record.update({'name': node['name'], 'size': node['size'], 'path': node['path'],
-                           'local': record.get('local') or planned_local})
+            self._prepare_record(node, record, planned_local, recorded)
             if record['state'] == 'unverified':
                 if size_on_disk(record.get('local')):
                     self.forget([record.get('restored_id')], node['size'])
@@ -1205,153 +971,16 @@ class Pipeline:
                 link['status'] = 'partial'
                 self.state.save()
                 return 'stopped'
-            if self.quota_limit and node['size'] > self.quota_limit - SPACE_HEADROOM:
-                # restoring this would fail half-way and leave the drive full
-                record.update({'state': 'too_big',
-                               'error': f'单文件 {human(node["size"])} 超过云盘配额'})
-                self.state.save()
-                self.log(f'  [{position}/{len(files)}] 跳过：{human(node["size"])} 超过云盘配额 '
-                         f'{node["name"][:40]}', 'warn')
+            capacity = self._check_capacity(node, record, link, f'{position}/{len(files)}')
+            if capacity == 'skip':
                 continue
-            space = self.space()
-            needed = node['size'] + SPACE_HEADROOM
-            resumed = False
-            if record.get('restored_id') and record.get('account_id') == self.account_id:
-                try:
-                    cloud_file = self.client.file(record['restored_id'])
-                    resumed = (cloud_file.get('kind') == 'drive#file'
-                               and int(cloud_file.get('size') or 0) == node['size']
-                               and not cloud_file.get('trashed'))
-                except PikPakError as error:
-                    if error.transient:
-                        raise
-            if not resumed and space['limit'] and space['free'] < needed:
-                self.log(f'云盘空间不足：转存 {human(node["size"])} 需要约 {human(needed)}，'
-                         f'可用 {human(space["free"])}', 'warn')
-                try:
-                    reclaimed = self.reclaim_workspace(needed)
-                except PikPakError as error:
-                    if error.transient:
-                        raise
-                    reclaimed = False
-                    self.log(f'Pack From Shared 清理失败：{error}', 'warn')
-                if not reclaimed:
-                    record.update({'state': 'failed', 'error': '云盘空间不足，当前文件无法转存'})
-                    link['status'] = 'partial'
-                    self.state.save()
-                    self.log(f'  [{position}/{len(files)}] 失败：云盘空间不足，无法转存 '
-                             f'{node["name"][:40]}', 'error')
-                    continue
-            if shutil.disk_usage(self.args.dest).free < node['size'] + LOCAL_HEADROOM:
-                self.log(f'目标盘空间不足（还差 {human(node["size"])}），停止', 'error')
-                link['status'] = 'partial'
-                self.state.save()
-                return 'blocked'
-            if self.files_done and self.args.gap:
-                if self.wait_gap(self.args.gap):
-                    link['status'] = 'partial'
-                    self.state.save()
-                    return 'stopped'
-            if self.stop():
-                link['status'] = 'partial'
-                self.state.save()
-                return 'stopped'
+            if capacity != 'ready':
+                return capacity
             self.files_left -= 1
             self.log(f'  [{position}/{len(files)}] {human(node["size"])} {node["path"][:70]}')
-            partial_before = None
-            try:
-                started = time.time()
-                record['state'] = 'restoring'
-                record['attempts'] += 1
-                self.state.save()
-                self.log('转存中：正在准备云端副本', 'debug')
-                restored = self.reuse_or_restore(job, node, record, report['token'])
-                self.log('等待云端文件就绪', 'debug')
-                self.wait_ready(restored, node['size'])
-                if self.stop():
-                    raise PikPakError('已中断（云端副本与本地进度已保留）')
-                partial_before = self.partial_bytes(planned_local)
-                local, how = self.fetch_to(restored, node, parent_dir, record)
-                if how == 'unverified':
-                    self.forget([restored], node['size'])
-                    self.files_done += 1          # bytes landed; the verdict is separate
-                    self.state.save()
-                    continue
-                record.update({'state': 'downloaded', 'local': local,
-                               'seconds': round(time.time() - started, 1)})
-                self.state.save()
-                self.forget([restored], node['size'])
-                record['state'] = 'done'
-                record['error'] = None
-                # a good copy is in place, so the bytes we could not vouch for are now
-                # provably waste; drop them rather than leave a second copy forever
-                stale = record.get('quarantined')
-                if stale and os.path.exists(stale):
-                    os.remove(stale)
-                    self.log(f'  旧的未通过副本已清掉 {os.path.basename(stale)[:44]}')
-                record['quarantined'] = None
-                self.state.save()
-                self.files_done += 1
-                self.bytes_done += node['size']
-                self.recovery.progressed()
-                self.throttle_hits = 0      # the counter means *consecutive*
-                secs = record.get('seconds') or 0
-                detail = f'，均速 {human(node["size"] / secs)}/s' if secs else ''
-                piece = record.get('hash_piece')
-                if piece:
-                    detail += f'，{piece >> 10} KiB 分片核对'
-                self.log(f'    完成（{int(secs) // 60}分{int(secs) % 60:02d}秒{detail}），'
-                         '云端已清理')
-            except (PikPakError, OSError) as error:
-                if isinstance(error, MutationOutcomeUnknown):
-                    record['attempts'] = max(record['attempts'] - 1, 0)
-                    record['state'] = 'retry'
-                    record['error'] = str(error)[:300]
-                    self.state.save()
-                    self.log(f'云端写入结果未知，停止重发；下次启动检查副本：{error}', 'error')
-                    return 'throttled'
-                if self.stop():
-                    record['state'] = 'retry'
-                    record['error'] = str(error)[:300]
-                    link['status'] = 'partial'
-                    self.state.save()
-                    self.log('本轮已中断；本地片段和已识别的云端副本保留供续传', 'warn')
-                    return 'stopped'
-                if isinstance(error, PikPakError) and error.transient:
-                    partial_growth = 0
-                    if record['state'] in ('downloaded', 'unverified'):
-                        # The transfer used its file slot even if cloud cleanup
-                        # failed. Later passes only need to finish that cleanup.
-                        self.files_done += 1
-                        self.bytes_done += node['size']
-                    else:
-                        if partial_before is not None:
-                            partial_growth = self.partial_bytes(planned_local) - partial_before
-                        record['attempts'] = max(record['attempts'] - 1, 0)
-                        record['state'] = 'retry'
-                        self.files_left += 1
-                    record['error'] = str(error)[:300]
-                    return self._temporary_failure(job, error, partial_growth=partial_growth)
-                if isinstance(error, TrafficCapped):
-                    # the cap is not this file's fault: hand back the attempt just
-                    # spent so the next run still has the full budget for it
-                    record['attempts'] = max(record['attempts'] - 1, 0)
-                    record['state'] = 'pending'
-                else:
-                    record['state'] = 'failed' if record['attempts'] >= MAX_ATTEMPTS else 'retry'
-                record['error'] = str(error)[:300]
-                link['status'] = 'partial'
-                self.state.save()
-                self.log(f'    失败（{record["state"]}）: {error}', 'warn')
-                try:
-                    self.forget([record.get('restored_id')], node['size'])
-                except PikPakError as cleanup_error:      # keep the reason, not the noise
-                    self.log(f'    云端清理也没成功，稍后重试: {cleanup_error}', 'warn')
-                if self.note_throttle(error):
-                    return 'throttled'
-                if record['state'] == 'failed':
-                    continue
-                return 'retry'
+            outcome = self._transfer_file(job, node, record, link, report['token'], planned_local)
+            if outcome is not None:
+                return outcome
         if adopted:
             self.log(f'{job["folder"]}: 已识别 {adopted} 个本地文件，跳过下载')
         # decided from the ids this listing produced, not from the url field on the
@@ -1518,244 +1147,12 @@ class Pipeline:
         return 1 if missing or wrong or failed else 0
 
     def report(self, jobs):
-        rows = []
-        failed = 0
-        skipped = 0
-        for job in jobs:
-            try:
-                report = self.inventory(job)
-            except PikPakError as error:
-                failed += 1
-                self.log(f'{job["share_id"][-10:]}: {error}', 'error')
-                rows.append({'folder': job['folder'], 'share_id': job['share_id'],
-                             'files': 0, 'bytes': 0, 'largest': 0, 'unfetchable': 0,
-                             'title': '', 'error': str(error)[:160]})
-                continue
-            skipped += report.get('skipped', 0)
-            files = report['files']
-            largest = max((node['size'] for node in files), default=0)
-            rows.append({'folder': job['folder'], 'share_id': job['share_id'],
-                         'files': len(files), 'bytes': report['total'], 'largest': largest,
-                         'unfetchable': sum(1 for node in files
-                                            if node['size'] > self.quota_limit - SPACE_HEADROOM),
-                         'title': report['title'], 'error': ''})
-            self.log(f'  {job["folder"]:<24}{len(files):>5} 个  {human(report["total"]):>10}'
-                     f'  最大 {human(largest)}')
-        fields = ('folder', 'share_id', 'files', 'bytes', 'largest', 'unfetchable', 'title', 'error')
-        directory = os.path.dirname(self.args.inventory_out)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with open(self.args.inventory_out, 'w', encoding='utf-8-sig', newline='') as handle:
-            writer = csv.DictWriter(handle, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(rows)
-        total = sum(row['bytes'] for row in rows)
-        blocked = sum(row['unfetchable'] for row in rows)
-        self.log(f'清单写出 {self.args.inventory_out}: {len(rows)} 链接 / {human(total)}'
-                 f' | 单文件超过云盘配额、无法下载 {blocked} 个'
-                 + (f' | 后缀过滤跳过 {skipped} 个' if skipped else ''))
-        return 1 if failed else 0
+        return reports.write_inventory(jobs, self.inventory, self.args.inventory_out,
+                                       self.quota_limit - SPACE_HEADROOM, self.log)
 
     def doctor(self):
-        """Preflight a machine before a long unattended run.
-
-        Everything in here has broken a deployment somewhere: a missing `curl`, a FIPS
-        build that refuses SHA-1, a destination volume that folds case, an expired
-        session noticed only after the fourth hour. Costs no cloud space, and takes no
-        lock, so it is safe to run while a download is in flight. Returns 1 when
-        something has to be fixed first, which makes it usable from a cron wrapper."""
-        try:
-            import fcntl
-        except ImportError:
-            fcntl = None
-        import hashlib
-
-        rows = []
-
-        def check(name, level, detail):
-            rows.append((name, level))
-            print(f'  {name:<11}{level:<6}{detail}')
-
-        print('环境预检（不占云盘额度，可在下载进行中跑）')
-        check('python', 'ok' if sys.version_info >= (3, 10) else 'FAIL',
-              f'{sys.version.split()[0]}，需要 >= 3.10')
-        try:
-            hashlib.sha1(b'probe').hexdigest()
-            check('sha1', 'ok', '内容核对可用')
-        except ValueError as error:                       # FIPS builds
-            check('sha1', 'FAIL', f'SHA-1 被解释器拒绝，内容核对不可用：{error}')
-        if fcntl is None:
-            check('平台', 'FAIL', '没有 fcntl，本工具不支持这个平台（Windows 请用 WSL）')
-        else:
-            check('平台', 'ok', 'fcntl 单实例锁可用')
-        curl = shutil.which('curl')
-        if self.args.connections > 1:
-            check('curl', 'ok' if curl else 'FAIL',
-                  (curl + '（分段下载要用它）') if curl
-                  else '缺 curl，而 --connections > 1 需要它：装 curl 或用 --connections 1')
-        else:
-            check('curl', 'ok' if curl else 'note',
-                  '单流用 urllib，不需要 curl' if not curl else curl)
-        # Each series holds its own progress; the account directory holds sessions.
-        wanted, by_path = [], {}
-        for label, path, needs_space in (('库目录', self.args.dest, True),
-                                         ('账号目录', self.account_dir, False)):
-            key = os.path.abspath(path)
-            if key in by_path:
-                by_path[key][0] += f'+{label}'
-                continue
-            row = [label, path, needs_space]
-            by_path[key] = row
-            wanted.append(row)
-        for label, path, needs_space in wanted:
-            if not os.path.isdir(path):
-                # creating it is what a run would do anyway; doing it here turns
-                # "no such path" into a reported failure instead of a traceback
-                try:
-                    os.makedirs(path, exist_ok=True)
-                except OSError as error:
-                    check(label, 'FAIL', f'{path} 建不出来：{error}')
-                    continue
-                check(label, 'ok', f'{path} 已创建')
-            if not os.access(path, os.W_OK):
-                check(label, 'FAIL', f'{path} 不可写')
-                continue
-            check(label, 'ok', f'{path} 可写')
-            if needs_space:
-                free = shutil.disk_usage(path).free
-                check('剩余空间', 'ok' if free >= LOCAL_HEADROOM else 'FAIL',
-                      f'{human(free)} 可用，{label}所在卷至少需要 {human(LOCAL_HEADROOM)}')
-        series = []
-        if os.path.isdir(self.args.dest):
-            for name in os.listdir(self.args.dest):
-                root = os.path.join(self.args.dest, name)
-                state_path = os.path.join(root, DOT_DIR_NAME, 'state.json')
-                if os.path.isdir(root) and not os.path.islink(root) and os.path.isfile(state_path):
-                    series.append((root, State(state_path, root=root, read_only=True)))
-        records = [rec for _, state in series for rec in state.data['files'].values()]
-        done = [rec for rec in records if rec.get('state') == 'done']
-        check('已有进度', 'ok', f'{len(series)} 个系列，{len(done)} 个完成记录 / {len(records)} 条')
-        if self.case_insensitive():
-            check('目的卷', 'note', '大小写不敏感：重名的不同大小写会改名让路（已按此处理）')
-        if fcntl:
-            busy = []
-            for root, _ in series:
-                lock_path = os.path.join(root, DOT_DIR_NAME, 'lock')
-                if not os.path.isfile(lock_path):
-                    continue
-                with open(lock_path) as handle:
-                    try:
-                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except OSError:
-                        busy.append(os.path.basename(root))
-            check('并发实例', 'warn' if busy else 'ok',
-                  f'正在下载：{", ".join(busy)}' if busy else '没有系列被其他进程占用')
-        proxies = {key: value for key, value in os.environ.items() if 'proxy' in key.lower()}
-        if proxies:
-            check('出口', 'ok', '、'.join(f'{key}={value}' for key, value in sorted(proxies.items())))
-        else:
-            # observed: a login worked only after the user exported *_proxy by hand —
-            # neither urllib nor curl reads a system or desktop proxy configuration
-            check('出口', 'note', '无 *_proxy 环境变量（urllib 与 curl 都不读系统/桌面代理'
-                              '设置，只读环境变量；被 PikPak 按地址拒绝时看这里）')
-        session = self.client.session
-        if not session.access_token:
-            check('会话', 'FAIL', '还没有可用会话；先运行 --login')
-            return self._doctor_verdict(rows)
-        minutes = int(session.expires_in() // 60)
-        check('会话', 'ok' if session.data.get('refresh_token') else 'warn',
-              f'user {session.user_id}，access_token 还有 {minutes} 分钟'
-              + ('' if session.data.get('refresh_token') else '，且没有 refresh_token（到点就得重登）'))
-        try:
-            space = self.client.space()
-            slots = self.client.offline_task_slots()
-            check('账号', 'ok', f'云盘 {human(space["usage"])}/{human(space["limit"])}'
-                              f'（回收站 {human(space["in_trash"])}）'
-                              f'，离线任务位 {slots["usage"]}/{slots["limit"]}')
-        except PikPakError as error:
-            check('账号', 'FAIL', f'API 走不通：{error}')
-            return self._doctor_verdict(rows)
-        try:
-            folders = [item for item in self.client.list_folder('*')
-                       if item.get('kind') == 'drive#folder'
-                       and item.get('name') == CLOUD_FOLDER_NAME]
-            if len(folders) > 1:
-                check('临时目录', 'FAIL', f'网盘根目录有 {len(folders)} 个 {CLOUD_FOLDER_NAME}')
-                return self._doctor_verdict(rows)
-            leftovers = self.client.list_folder(folders[0]['id']) if folders else []
-        except PikPakError as error:
-            check('云端残留', 'warn', f'列不出来：{error}')
-        else:
-            size = sum(int(item.get('size') or 0) for item in leftovers)
-            check('云端残留', 'warn' if leftovers else 'ok',
-                  f'{CLOUD_FOLDER_NAME} 内 {len(leftovers)} 项、{human(size)}；'
-                  '只有空间不足时才会询问是否清理'
-                  if leftovers else f'{CLOUD_FOLDER_NAME} 内没有待清理内容')
-        return self._doctor_verdict(rows)
-
-    @staticmethod
-    def _doctor_verdict(rows):
-        failed = [name for name, level in rows if level == 'FAIL']
-        warned = [name for name, level in rows if level == 'warn']
-        print(f'结论：{len(failed)} 项必须先处理'
-              + (f'（{", ".join(failed)}）' if failed else '')
-              + (f'，{len(warned)} 项提醒' if warned else ''))
-        return 1 if failed else 0
+        return reports.doctor(self.args, self.account_dir, self.client,
+                              self.case_insensitive, LOCAL_HEADROOM)
 
     def status(self):
-        """Per-folder progress plus an ETA from the throughput this run actually
-        got, not a theoretical one."""
-        by_link = collections.defaultdict(list)
-        for rec in self.state.data['files'].values():
-            by_link[rec.get('link_key')].append(rec)
-        links = sorted(self.state.data['links'].items(), key=lambda kv: kv[1].get('order') or 999)
-        if links:
-            # a header with no rows underneath reads as broken output, which is exactly
-            # what it looks like when --dest names a library that has no journal yet
-            print(f"{'folder':<26}{'status':<12}{'files':>7}{'done':>6}"
-                  f"{'bytes':>11}{'planned':>11}  progress")
-        totals = {'got': 0, 'planned': 0, 'spent': 0.0, 'skipped': 0}
-        for link_key, info in links:
-            records = by_link.get(link_key, [])
-            recorded_bytes = sum(rec['size'] for rec in records)
-            planned = max(int(info.get('total_bytes') or 0), recorded_bytes)
-            file_count = max(int(info.get('file_count') or 0), len(records))
-            got = sum(rec['size'] for rec in records if rec['state'] == 'done')
-            spent = sum(rec.get('seconds') or 0 for rec in records if rec['state'] == 'done')
-            skipped = sum(rec['size'] for rec in records if rec['state'] == 'too_big')
-            over = sum(1 for rec in records if rec['state'] == 'too_big')
-            done = sum(1 for rec in records if rec['state'] == 'done')
-            share = (got / planned * 100) if planned else 0
-            note = f'  ({over} over quota)' if over else ''
-            unverified = sum(1 for rec in records if rec['state'] == 'unverified')
-            if unverified:
-                note += f'  ({unverified} unverified)'
-            folder = (info.get('folder') or link_key[-10:])[:25]
-            print(f'{folder:<26}{(info.get("status") or "-"):<12}{file_count:>7}{done:>6}'
-                  f'{human(got):>11}{human(planned):>11}  {share:5.1f}% '
-                  f"{'#' * int(share / 4)}{note}")
-            totals['got'] += got
-            totals['planned'] += planned
-            totals['spent'] += spent
-            totals['skipped'] += skipped
-        remaining = max(totals['planned'] - totals['got'] - totals['skipped'], 0)
-        if totals['spent'] and totals['got']:
-            rate = totals['got'] / totals['spent']
-            hours = remaining / rate / 3600 if rate else 0
-            print(f"合计 {human(totals['got'])} / {human(totals['planned'])}，"
-                  f"实测 {human(rate)}/s，剩余 {human(remaining)} 约需 "
-                  f'{hours:.0f} 小时（{hours / 24:.1f} 天）')
-        partial = sorted({path + '.part' for rec in self.state.data['files'].values()
-                          for path in (rec.get('local'), rec.get('home')) if path
-                          and os.path.isfile(path + '.part')})
-        for path in partial:
-            age = time.time() - os.path.getmtime(path)
-            print(f'下载中: {os.path.basename(path)[:52]}… {human(os.path.getsize(path))}'
-                  f'（{age:.0f}s 前还在写）')
-        if not links and not partial:
-            print(f'{self.args.state_dir} 里没有任何进度记录：这个库还没跑过，'
-                  '或者 --dest 没指到那个库（进度跟着库走）')
-        free = disk_free(self.args.dest)
-        print(f'本地剩余 {human(free)}' if free is not None else
-              f'本地 {self.args.dest} 还没法测量')
-        return 0
+        return reports.show_status(self.state, self.args)

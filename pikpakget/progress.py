@@ -3,6 +3,8 @@ import threading
 import time
 from collections import deque
 
+from .output import human
+
 SPEED_WINDOW = 5      # displayed speed: the recent seconds, honestly
 ETA_WINDOW = 60       # ETA: last-minute average, so a brief dip cannot double it
 
@@ -22,7 +24,6 @@ class TransferProgress:
         self.current = written
 
     def render(self, force=False):
-        from .pipeline import human
         now = time.monotonic()
         interval = 1 if self.log.is_terminal else 30
         if not force and now - self.last < interval:
