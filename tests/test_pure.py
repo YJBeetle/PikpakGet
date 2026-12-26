@@ -1745,6 +1745,50 @@ class TestShareLocalHierarchy(RunLinkHarness):
         self.pipeline.file_pattern = None
         self.assertEqual(self.pipeline.run([job]), 0)
 
+    def test_file_selection_rejects_truncated_and_ambiguous_results(self):
+        self.selectable_share('189*')
+        report = self.pipeline.client.walk_share('S', '')
+        self.pipeline.client.walk_share = lambda *a, **kw: report
+        report['truncated'] = True
+        with self.assertRaisesRegex(self.module.PikPakError, '截断'):
+            self.pipeline.inventory(self.job())
+        report['truncated'] = False
+        report['nodes'].append(self.file('189.txt', 'duplicate'))
+        with self.assertRaisesRegex(self.module.PikPakError, '重复'):
+            self.pipeline.inventory(self.job())
+
+    def test_selected_partial_requires_matching_hash_across_accounts(self):
+        digest = fold(bytes(10), 1 << 20)
+        self.pipeline.client.prepare_workspace = lambda: 'pack'
+        self.pipeline.client.list_folder = lambda folder: []
+        for old_hash, new_hash, expected_offset in (
+                (digest, digest, 4), ('different', digest, 0),
+                (None, digest, 0), (digest, None, 0)):
+            with self.subTest(old=old_hash, new=new_hash):
+                self.selectable_share('A/189.mp4')
+                job = self.job()
+                job['folder'] = f'Series{len(self.downloads)}'
+                job['url'] += '/' + job['folder']
+                nodes = self.pipeline.client.walk_share('S', '')['nodes']
+                next(node for node in nodes if node['id'] == 'F1')['hash'] = new_hash
+                self.pipeline.account_id = 'second'
+                parent = os.path.join(self.lib, job['folder'], 'A')
+                os.makedirs(parent)
+                path = os.path.join(parent, '189.mp4')
+                with open(path + '.part', 'wb') as handle:
+                    handle.write(bytes(4))
+                self.pipeline.state.file('F1', job['url']).update(
+                    local=path, home=path, source_hash=old_hash, account_id='first', state='retry')
+                offsets = []
+
+                def stream(url, target, expected, resume, **kwargs):
+                    offsets.append(resume)
+                    return self.fake_stream(url, target, expected, resume)
+
+                self.module.download_stream = stream
+                self.assertEqual(self.pipeline.run([job]), 0)
+                self.assertEqual(offsets, [expected_offset])
+
     def test_file_exact_then_full_share_reuses_finished_file(self):
         self.selectable_share('A/子/189.mp4')
         job = self.job()

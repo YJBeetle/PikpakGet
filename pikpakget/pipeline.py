@@ -1161,7 +1161,8 @@ class Pipeline:
                                   and previous_hash != node['hash'])
             changed_account_without_hash = bool(
                 self.account_id and record.get('account_id')
-                and record['account_id'] != self.account_id and not node.get('hash'))
+                and record['account_id'] != self.account_id
+                and (not previous_hash or not node.get('hash')))
             if changed_source or changed_account_without_hash:
                 # Range-resuming bytes from an unidentified source can produce a
                 # right-sized splice of two different files.
