@@ -149,11 +149,19 @@ def decode_share_file_id(file_id, share_id):
     return base64.urlsafe_b64encode(mixed).decode().rstrip('=') + file_id[-6:-4]
 
 
-def _loads(raw):
+def _decode_response(status, raw):
+    if status == 204 and not raw:
+        return status, {}
     try:
-        return json.loads(raw.decode('utf-8'))
-    except Exception:                                          # noqa: BLE001
-        return {}
+        body = json.loads(raw.decode('utf-8'))
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        return status, body
+    # A successful HTTP status with an unreadable body gives no proof of
+    # mutation outcome. Use the same policy as a lost response.
+    return (None if 200 <= status < 300 else status), {
+        'error_description': '服务端未返回有效的 JSON 对象'}
 
 
 def _is_folder(item):
@@ -364,7 +372,7 @@ class Client:
                     if not chunk:
                         break
                     chunks.append(chunk)
-                return response.status, _loads(b''.join(chunks))
+                return _decode_response(response.status, b''.join(chunks))
         except TRANSPORT_ERRORS as error:
             return None, {'error_description': str(transport_error(error))}
 
@@ -621,13 +629,21 @@ class Client:
     # ----------------------------------------------------------------  internal
     def _paginate(self, path, params):
         page_token = None
+        seen = set()
         while True:
             request = dict(params)
             if page_token:
                 request['page_token'] = page_token
             body = self.call('GET', path, params=request)
-            for item in body.get('files') or []:
-                yield item
+            files = body.get('files')
             page_token = body.get('next_page_token')
+            if (not isinstance(files, list)
+                    or any(not isinstance(item, dict) or not item.get('id') for item in files)
+                    or (page_token is not None and not isinstance(page_token, str))):
+                raise PikPakError('文件列表响应不完整', action=path, network=True)
+            if page_token and page_token in seen:
+                raise PikPakError('文件列表重复返回相同分页标记', action=path, network=True)
+            yield from files
             if not page_token:
                 return
+            seen.add(page_token)

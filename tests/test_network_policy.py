@@ -119,3 +119,39 @@ class TestRequestPolicy(unittest.TestCase):
         self.assertFalse(error.throttled)
         error = self.client._response_error(403, {'error_description': 'failed to generate token'}, 'read')
         self.assertFalse(error.throttled, 'generate contains rate, but is not a rate-limit signal')
+
+
+class TestMalformedResponses(unittest.TestCase):
+    def test_empty_success_and_malformed_error(self):
+        from pikpakget.api import _decode_response
+        self.assertEqual(_decode_response(204, b''), (204, {}))
+        self.assertEqual(_decode_response(403, b'not JSON')[0], 403)
+        for raw in (b'', b'{', b'[]', b'null', b'\xff'):
+            self.assertIsNone(_decode_response(200, raw)[0])
+
+    def test_invalid_json_retries_reads_but_not_restore(self):
+        client = Client(session_path=None)
+        client.captcha_token = mock.Mock(return_value='token')
+        client._wait = mock.Mock()
+
+        def response(raw):
+            result = mock.MagicMock(status=200)
+            result.read.side_effect = [raw, b'']
+            return result
+
+        with mock.patch('urllib.request.urlopen', side_effect=[
+                response(b'{'), response(b'{"files":[]}'), response(b'{')]) as send:
+            self.assertEqual(client.call('GET', '/v1/files'), {'files': []})
+            with self.assertRaises(RestoreOutcomeUnknown):
+                client.restore('s', 't', ['file'], 'pack')
+            self.assertEqual(send.call_count, 3)
+
+    def test_bad_second_page_never_finishes_share(self):
+        client = Client(session_path=None)
+        client.share_info = mock.Mock(return_value={'file_num': 2})
+        first = {'files': [{'id': 'a', 'name': 'a'}], 'next_page_token': 'next'}
+        for last in ({}, {'files': None}, {'files': [{}]}, first):
+            client.call = mock.Mock(side_effect=[first, last])
+            with self.assertRaises(PikPakError) as raised:
+                client.walk_share('s')
+            self.assertTrue(raised.exception.transient)
