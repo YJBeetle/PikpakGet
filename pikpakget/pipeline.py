@@ -1355,14 +1355,18 @@ class Pipeline:
             self.log(f'{job["folder"]}: 已识别 {adopted} 个本地文件，跳过下载')
         # decided from the ids this listing produced, not from the url field on the
         # records: a key format change must never be able to hide unfinished work
-        pending = [node_id for node_id in (item['id'] for item in all_files)
-                   if self.state.data['files'].get(file_key(key, node_id), {}).get('state')
-                   not in ('done', 'too_big')]
+        selected = {node['id'] for node in files} if self.file_pattern is not None else set()
+        pending = []
+        for item in all_files:
+            node_id = item['id']
+            status = self.state.data['files'].get(file_key(key, node_id), {}).get('state')
+            if status == 'done' or (status == 'too_big' and node_id not in selected):
+                continue
+            pending.append(node_id)
         link['status'] = 'done' if not pending and not report['truncated'] else 'incomplete'
         link['pending_files'] = len(pending)
         self.state.save()
-        if self.file_pattern is not None:
-            selected = {node['id'] for node in files}
+        if selected:
             pending = [node_id for node_id in pending if node_id in selected]
         if pending:
             self.log(f'{job["folder"]}: 仍有 {len(pending)} 个文件未完成', 'warn')

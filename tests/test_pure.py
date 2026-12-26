@@ -1730,6 +1730,21 @@ class TestShareLocalHierarchy(RunLinkHarness):
             'nodes': nodes, 'pass_code_token': 'TOKEN', 'truncated': False}
         self.module.download_stream = self.fake_stream
 
+    def test_selected_oversize_file_fails_even_if_other_matches_succeed(self):
+        self.selectable_share('189*')
+        job = self.job()
+        self.pipeline.client.walk_share('S', '')['nodes'][-1]['size'] = 8 << 30
+        self.pipeline.args.repeat = 1
+        self.assertEqual(self.pipeline.run([job]), 1)
+        self.assertEqual(len(self.downloads), 1)
+        self.assertEqual(self.pipeline.state.file('F5')['state'], 'too_big')
+        self.assertEqual(self.pipeline.state.link(job['url'])['status'], 'incomplete')
+        self.pipeline.file_pattern = '189.txt'
+        self.assertEqual(self.pipeline.run([job]), 1)
+        self.assertEqual(len(self.downloads), 1)
+        self.pipeline.file_pattern = None
+        self.assertEqual(self.pipeline.run([job]), 0)
+
     def test_file_exact_then_full_share_reuses_finished_file(self):
         self.selectable_share('A/子/189.mp4')
         job = self.job()
