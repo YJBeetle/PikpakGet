@@ -172,7 +172,7 @@ class TestTaskNetworkRecovery(unittest.TestCase):
         self.assertEqual(requests, [0, 0, 0, 1024, 1024, 1024])
         self.assertEqual(self.pipeline.consecutive_failures, 3)
         self.assertTrue(self.pipeline.transient_limit_reached)
-        self.assertEqual(os.path.getsize(os.path.join(root, 'file.bin.part')), 1024)
+        self.assertEqual(self.pipeline.partial_bytes(self.pipeline.state.file('source')), 1024)
         self.assertEqual([c.args[0] for c in self.pipeline.wait_gap.call_args_list],
                          [5, 15, 5, 5, 15])
         self.pipeline.client.cleanup.assert_not_called()

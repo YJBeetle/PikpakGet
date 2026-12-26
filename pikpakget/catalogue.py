@@ -28,7 +28,7 @@ def safe_name(name, limit=200):
         text = '_' + text
     # a series keeps its journal in <dest>/<series>/.pikpakget, so a share folder or file that
     # arrives with exactly that name would otherwise be written into (or over) it
-    if text == DOT_DIR_NAME:
+    if text.casefold() == DOT_DIR_NAME:
         text = '_' + text
     text = text.strip(' ')
     if len(text.encode('utf-8')) > limit:

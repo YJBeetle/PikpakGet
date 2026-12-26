@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from . import reports
+from .local import check_partial, discard_partial, partial_path
 from .api import Client, PikPakError, TrafficCapped, account_dir
 from .catalogue import parse_skip_ext, safe_name, select_files
 from .output import Log, human
@@ -358,32 +359,34 @@ class Pipeline:
                         pass
         return self._case_folded
 
-    def partial_bytes(self, final):
-        segments = f'{final}.part.segs{self.args.connections}'
+    def partial_bytes(self, record):
+        part = partial_path(self.args.state_dir, record)
+        segments = f'{part}.segs{self.args.connections}'
         if self.args.connections > 1 and os.path.isdir(segments):
             return sum(size_on_disk(os.path.join(segments, name)) or 0
                        for name in os.listdir(segments) if name.isdigit())
-        return size_on_disk(final + '.part') or 0
+        return size_on_disk(part) or 0
 
     def fetch_to(self, file_id, node, dest_dir, record=None):
         final = self.dest_path(node, dest_dir)
+        if record is None:
+            record = {'source_id': node.get('id') or node['path']}
         # Callers may supply a simple logging function instead of the CLI logger.
         if not isinstance(self.log, Log):
             local, how = self._fetch_to(file_id, node, dest_dir, record)
         else:
-            with TransferProgress(self.log, node['size'], self.partial_bytes(final)) as progress:
+            with TransferProgress(self.log, node['size'], self.partial_bytes(record)) as progress:
                 local, how = self._fetch_to(file_id, node, dest_dir, record, progress.update)
         if how == 'transfer-ready':
             return self.promote(local, final, node, record)
         return local, how
 
     def _fetch_to(self, file_id, node, dest_dir, record=None, on_progress=None):
-        """Stream the file to its final folder. Downloading straight into the
-        destination (via `.part`) means an interrupted run never leaves a partial
-        file that looks complete."""
         self.ensure_local_dir(dest_dir)
         final = self.dest_path(node, dest_dir)
-        part = f'{final}.part'
+        part = partial_path(self.args.state_dir, record)
+        check_partial(part)
+        os.makedirs(os.path.dirname(part), mode=0o700, exist_ok=True)
         expected = node['size']
         # isfile, not exists: a stray directory at that path is not a finished file
         if os.path.isfile(final):
@@ -452,27 +455,6 @@ class Pipeline:
                                   on_progress=on_progress)
         require_complete(written, expected)
         return part, 'transfer-ready'
-
-    def discard_partial(self, final):
-        """Drop download fragments that have no matching progress record."""
-        partial = final + '.part'
-        removed = False
-        if os.path.isfile(partial) or os.path.islink(partial):
-            os.unlink(partial)
-            removed = True
-        parent = os.path.dirname(partial)
-        prefix = os.path.basename(partial) + '.segs'
-        for name in os.listdir(parent):
-            if not name.startswith(prefix):
-                continue
-            segments = os.path.join(parent, name)
-            if os.path.isdir(segments) and not os.path.islink(segments):
-                shutil.rmtree(segments)
-            else:
-                os.unlink(segments)
-            removed = True
-        if removed:
-            self.log(f'没有可信进度，已删除旧下载片段：{os.path.basename(final)[:56]}', 'warn')
 
     def existing_matches(self, path, node, record=None):
         """Adopt by path and size; --verify also checks a reported content hash,
@@ -687,7 +669,7 @@ class Pipeline:
 
     def _prepare_record(self, node, record, planned_local, recorded):
         if not recorded:
-            self.discard_partial(planned_local)
+            discard_partial(partial_path(self.args.state_dir, record))
         if record.get('local') != planned_local and not (
                 record.get('state') == 'unverified'
                 and record.get('home') == planned_local):
@@ -707,9 +689,7 @@ class Pipeline:
         if changed_source or changed_account_without_hash:
             # Range-resuming bytes from an unidentified source can produce a
             # right-sized splice of two different files.
-            home = record.get('home') or record.get('local')
-            if home:
-                self.discard_partial(home)
+            discard_partial(partial_path(self.args.state_dir, record))
             record['state'] = 'pending'
         record['source_hash'] = node.get('hash')
         record.update({'name': node['name'], 'size': node['size'], 'path': node['path'],
@@ -782,7 +762,7 @@ class Pipeline:
             self.wait_ready(restored, node['size'])
             if self.stop():
                 raise PikPakError('已中断（云端副本与本地进度已保留）')
-            partial_before = self.partial_bytes(planned_local)
+            partial_before = self.partial_bytes(record)
             local, how = self.fetch_to(restored, node, os.path.dirname(planned_local), record)
             if how == 'unverified':
                 self.forget([restored], node['size'])
@@ -838,7 +818,7 @@ class Pipeline:
                     self.bytes_done += node['size']
                 else:
                     if partial_before is not None:
-                        partial_growth = self.partial_bytes(planned_local) - partial_before
+                        partial_growth = self.partial_bytes(record) - partial_before
                     record['attempts'] = max(record['attempts'] - 1, 0)
                     record['state'] = 'retry'
                     self.files_left += 1

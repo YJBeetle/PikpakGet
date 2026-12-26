@@ -11,7 +11,6 @@ non-zero exit code, but the right reaction is the opposite: an HTTP refusal mean
 back off and lower concurrency, a starved lane means segmentation is pointless here
 and a single stream will be faster.
 """
-import glob as _glob
 import hashlib
 import os
 import shutil
@@ -19,6 +18,7 @@ import subprocess
 import threading
 import time
 
+from .local import segment_dirs
 from .api import PikPakError
 from .network import (TRANSPORT_ERRORS, check_stop, interruptible_wait, transport_error,
                       require_complete)
@@ -356,7 +356,7 @@ def download_segments(url_of, target, total, connections, wait=time.sleep,
 
     check_stop(stop)
     seg_dir = _segment_path(target, connections)
-    for stale in sorted(_glob.glob(f'{target}.segs*')):
+    for stale in segment_dirs(target):
         if stale != seg_dir:
             shutil.rmtree(stale, ignore_errors=True)
     plan = plan_segments(total, connections, seg_dir)

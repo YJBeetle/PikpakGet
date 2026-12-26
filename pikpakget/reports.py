@@ -6,6 +6,7 @@ import shutil
 import sys
 import time
 
+from .local import partial_path
 from .api import CLOUD_FOLDER_NAME, DOT_DIR_NAME, PikPakError
 from .output import human
 from .state import State
@@ -259,12 +260,14 @@ def show_status(state, args):
         print(f"合计 {human(totals['got'])} / {human(totals['planned'])}，"
               f"实测 {human(rate)}/s，剩余 {human(remaining)} 约需 "
               f'{hours:.0f} 小时（{hours / 24:.1f} 天）')
-    partial = sorted({path + '.part' for rec in state.data['files'].values()
-                      for path in (rec.get('local'), rec.get('home')) if path
-                      and os.path.isfile(path + '.part')})
-    for path in partial:
+    partial = []
+    for rec in state.data['files'].values():
+        path = partial_path(args.state_dir, rec)
+        if rec.get('local') and os.path.isfile(path):
+            partial.append((rec['local'], path))
+    for local, path in sorted(partial):
         age = time.time() - os.path.getmtime(path)
-        print(f'下载中: {os.path.basename(path)[:52]}… {human(os.path.getsize(path))}'
+        print(f'下载中: {os.path.basename(local)[:52]}.part… {human(os.path.getsize(path))}'
               f'（{age:.0f}s 前还在写）')
     if not links and not partial:
         print(f'{args.state_dir} 里没有任何进度记录：这个库还没跑过，'

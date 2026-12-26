@@ -264,6 +264,12 @@ class RunLinkHarness(unittest.TestCase):
         self.addCleanup(setattr, pipeline_module, 'download_stream', pipeline_module.download_stream)
         self.downloads = []
 
+    def partial(self, source='SHAREFILE1', link='https://mypikpak.com/s/EXAMPLEID1111111111'):
+        from pikpakget.local import partial_path
+        path = partial_path(self.pipeline.args.state_dir, {'link_key': link, 'source_id': source})
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return path
+
     def fake_stream(self, url, target, expected=0, resume=0, *rest, **kwargs):
         self.downloads.append((target, expected))
         with open(target, 'wb') as handle:
@@ -474,7 +480,7 @@ class TestNetworkBudget(RunLinkHarness):
         self.assertEqual(status, 'retry')
         record = self.pipeline.state.file('SHAREFILE1')
         self.assertEqual(record['attempts'], 0)
-        self.assertEqual(os.path.getsize(record['local'] + '.part'), 99)
+        self.assertEqual(os.path.getsize(self.partial()), 99)
 
     def test_network_failure_does_not_consume_file_attempts(self):
         from pikpakget.api import PikPakError
@@ -577,8 +583,7 @@ class TestSkipExt(RunLinkHarness):
                'folder': 'Series', 'order': 1,
                'key': 'https://mypikpak.com/s/EXAMPLEID1111111111'}
         self.assertEqual(self.pipeline.run_link(job), 'ok')
-        self.assertEqual([os.path.basename(target) for target, _ in self.downloads],
-                         ['movie.mp4.part'])
+        self.assertEqual([target for target, _ in self.downloads], [self.partial('F2')])
         self.assertFalse(os.path.exists(os.path.join(self.lib, 'Series', 'ad.txt')))
         self.assertEqual(self.pipeline.state.link(job['key'])['status'], 'done')
 
@@ -656,7 +661,7 @@ class TestContentVerificationOnPromote(RunLinkHarness):
         self.assertEqual(status, 'retry')
         final = os.path.join(self.lib, 'Series', 'a.mp4')
         self.assertFalse(os.path.exists(final))
-        self.assertFalse(os.path.exists(final + '.part'), 'a retry must not resume bad bytes')
+        self.assertFalse(os.path.exists(self.partial()), 'a retry must not resume bad bytes')
         record = self.pipeline.state.file('SHAREFILE1')
         self.assertEqual(record['state'], 'retry')
         self.assertIn('内容 hash', record['error'])
@@ -746,23 +751,42 @@ class TestExistingFileRecognition(RunLinkHarness):
 
 
 class TestPartWithoutProgress(RunLinkHarness):
+    def test_completed_part_and_segment_lookalikes_survive(self):
+        self.run_one(name='a.part', size=10)
+        folder = os.path.join(self.lib, 'Series')
+        other = os.path.join(folder, 'a.part.segs4')
+        os.mkdir(other)
+        self.pipeline.inventory = lambda job: {
+            'title': 'Series', 'token': 'T', 'files': [
+                dict(id='second', name='a', path='a', size=20, hash=None, is_folder=False)],
+            'total': 20, 'folders': 0, 'truncated': False}
+        self.assertEqual(self.pipeline.run_link(dict(
+            url='https://mypikpak.com/s/EXAMPLEID1111111111', share_id='S',
+            folder='Series', order=1)), 'ok')
+        self.assertEqual(os.path.getsize(os.path.join(folder, 'a.part')), 10)
+        self.assertTrue(os.path.isdir(other))
+        self.assertEqual(os.path.getsize(os.path.join(folder, 'a')), 20)
+
+    def test_partial_key_includes_link(self):
+        self.assertNotEqual(self.partial('x', 'a'), self.partial('x', 'b'))
+
     def test_existing_complete_file_still_clears_untracked_partial(self):
         folder = os.path.join(self.lib, 'Series')
         os.makedirs(folder)
         final = os.path.join(folder, 'movie.mp4')
         with open(final, 'wb') as handle:
             handle.write(bytes(10))
-        with open(final + '.part', 'wb') as handle:
+        with open(self.partial(), 'wb') as handle:
             handle.write(b'old')
         result, _ = self.run_one(name='movie.mp4', size=10)
         self.assertEqual(result, 'ok')
-        self.assertFalse(os.path.exists(final + '.part'))
+        self.assertFalse(os.path.exists(self.partial()))
         self.assertEqual(self.downloads, [])
 
     def test_missing_file_record_discards_only_current_file_fragments(self):
         folder = os.path.join(self.lib, 'Series')
         os.makedirs(folder)
-        partial = os.path.join(folder, 'movie.mp4.part')
+        partial = self.partial()
         other = os.path.join(folder, 'other.mp4.part')
         with open(partial, 'wb') as handle:
             handle.write(b'old')
@@ -792,7 +816,7 @@ class TestPartWithoutProgress(RunLinkHarness):
         folder = os.path.join(self.lib, 'Series')
         os.makedirs(folder)
         final = os.path.join(folder, 'movie.mp4')
-        with open(final + '.part', 'wb') as handle:
+        with open(self.partial(), 'wb') as handle:
             handle.write(b'12345')
         job = {'url': 'https://mypikpak.com/s/EXAMPLEID1111111111',
                'folder': 'Series'}
@@ -1010,12 +1034,13 @@ class TestStatusWithoutProgress(unittest.TestCase):
         self.pipeline.state.link(key).update({
             'order': 1, 'folder': 'Series', 'status': 'active',
             'file_count': 1199, 'total_bytes': 2000})
-        partial = os.path.join(self.pipeline.args.dest, 'Series', 'Root', 'Child', 'one.mp4.part')
+        from pikpakget.local import partial_path
+        partial = partial_path(self.pipeline.args.state_dir, self.pipeline.state.file('F1', key))
         os.makedirs(os.path.dirname(partial))
         with open(partial, 'wb') as handle:
             handle.write(b'x' * 20)
         self.pipeline.state.file('F1', key).update({
-            'state': 'done', 'local': partial.removesuffix('.part'), 'size': 100})
+            'state': 'done', 'local': os.path.join(self.pipeline.args.dest, 'Root', 'Child', 'one.mp4'), 'size': 100})
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             self.pipeline.status()
@@ -1774,7 +1799,7 @@ class TestShareLocalHierarchy(RunLinkHarness):
                 parent = os.path.join(self.lib, job['folder'], 'A')
                 os.makedirs(parent)
                 path = os.path.join(parent, '189.mp4')
-                with open(path + '.part', 'wb') as handle:
+                with open(self.partial('F1', job['url']), 'wb') as handle:
                     handle.write(bytes(4))
                 self.pipeline.state.file('F1', job['url']).update(
                     local=path, home=path, source_hash=old_hash, account_id='first', state='retry')
