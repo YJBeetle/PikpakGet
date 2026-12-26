@@ -51,7 +51,9 @@ A link may carry a folder path (`/s/<share id>/<folder id>/…`). Such a link li
 
 The local library keeps the share's folder tree beneath the chosen series folder. For example, a file in the share's `Studio/Unnumbered` folders goes to `DIR/Series/Studio/Unnumbered/`. A share containing one root file, or several root files without a folder, puts those files directly in `DIR/Series/`. The share title is not used as a directory name. Empty share folders are created, too. The tool does not move files from the previous flat layout; if an old path differs from the new path, it downloads to the new location.
 
-The cloud staging folder is `Pack From Shared`. At the start of a download, the tool lists leftover items and asks whether to clear them; it asks again if a later file cannot fit. The prompt is `[Y/n]`: Enter, `y`, or `yes` (case-insensitive) permanently deletes all listed items, including those with unknown ownership. Entering `n`, other text, or interrupting keeps the items. `-y` skips the prompt and confirms the same full cleanup. Without an interactive terminal or `-y`, items are kept. If a file still cannot fit and the folder is empty or clearing it does not free enough space, that file is marked failed. Cleanup is limited to `Pack From Shared`.
+The cloud staging folder is `Pack From Shared`. At the start of a download, the tool lists leftover items and asks whether to clear them; it asks again if a later file cannot fit. The prompt is `[Y/n]`: Enter, `y`, or `yes` (case-insensitive) permanently deletes all listed items, including those with unknown ownership. Entering `n`, other text, or interrupting keeps the items. `-y` skips the prompt and confirms the same full cleanup. Without an interactive terminal or `-y`, items are kept. If a file still cannot fit and the folder is empty or clearing it does not free enough space, that file is marked failed. Cleanup is limited to `Pack From Shared`. After confirmation, the tool checks the folder again and excludes items moved away or added since the prompt.
+
+Before restoring a file, the tool records which items are already in the folder. If the connection fails after submission, rerunning the same series checks for the new copy first. Startup cleanup protects entries added after a pending restore, even with `-y`. Multiple matches or a timeout stop the operation to avoid duplicate restores.
 
 ## Common commands
 
@@ -82,7 +84,7 @@ The cloud staging folder is `Pack From Shared`. At the start of a download, the 
 | `--no-delete` | off | Keep this run's cloud copies; low space may later prompt to clear them |
 | `--log -` | log file | Print only to the terminal |
 | `-v` | off | Show stage detail (restore, verify, cleanup) at debug level |
-| `-y` | off | Skip the cleanup prompt; delete all `Pack From Shared` items, including unknown ones |
+| `-y` | off | Skip the cleanup prompt; delete the listed `Pack From Shared` items, including unknown ones |
 | `--skip-bad-lines` | off | Ignore unparsable link lines |
 
 See `python3 -m pikpakget --help` for all options.
@@ -125,11 +127,13 @@ The task retries after exhausted request retries or interrupted transfers. Three
 
 If a cloud write such as a restore or folder creation loses its reply after submission, it may already have taken effect. The tool reports an unknown write outcome and stops replaying it; the next run checks the cloud state. Disk errors, explicit credential rejection and confirmed downstream caps remain separate from ordinary network retries.
 
+Single-stream resumes and parallel segments validate the returned byte range and total size before appending data.
+
 Downloads go to a `.part` file first. When complete, the tool tries to verify them against the share's content hash. The hash's block format is inferred from samples; failure to match a known block size does not prove that the bytes are corrupt. After retries are exhausted, the bytes are kept as `.unverified` and are not treated as verified.
 
 Transfer fragments live in `.pikpakget/partials/`, keyed by share and file ID. A matching progress record lets the tool resume them. Files beside the destination with names ending in `.part` are left untouched and are never used for resuming.
 
-On a new scan, an existing file is accepted by its relative path and exact size without another download, including when the series journal was lost. This fast check can accept different bytes of the same length. Add `--verify` to check existing files against the share's content hash; a mismatch preserves the old file under a conflict name and downloads a new copy. Files verified before are not hashed again while the source hash, size and mtime all agree, and a freshly verified download records that state on the spot. When the share supplies no hash, the tool warns and falls back to path and size. `--verify --dry-run` scans and reports missing files, wrong sizes, and hash mismatches without downloading, renaming, or cloud cleanup. Newly downloaded files still receive their usual hash check. The previous standalone `--verify` audit mode has been removed.
+On a new scan, an existing file is accepted by its relative path and exact size without another download, including when the series journal was lost. A change in the recorded source hash triggers a content check automatically. Otherwise this fast check can accept different bytes of the same length. Add `--verify` to check existing files against the share's content hash; a mismatch preserves the old file under a conflict name and downloads a new copy. Files verified before are not hashed again while the source hash, size and mtime all agree, and a freshly verified download records that state on the spot. When the share supplies no hash, the tool warns and falls back to path and size. `--verify --dry-run` scans and reports missing files, wrong sizes, and hash mismatches without downloading, renaming, or cloud cleanup. Newly downloaded files still receive their usual hash check. The previous standalone `--verify` audit mode has been removed.
 
 The old `DIR/.pikpakget/` journal is not read or migrated. Move existing downloads into their series folders yourself; a later run will recognize them using the rules above.
 

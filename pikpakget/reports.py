@@ -6,7 +6,7 @@ import shutil
 import sys
 import time
 
-from .local import partial_path
+from .fragments import partial_path
 from .api import CLOUD_FOLDER_NAME, DOT_DIR_NAME, PikPakError
 from .output import human
 from .state import State

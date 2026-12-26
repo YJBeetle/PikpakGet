@@ -3,7 +3,7 @@ import unittest
 from argparse import Namespace
 from unittest.mock import Mock
 
-from pikpakget.errors import PikPakError
+from pikpakget.errors import PikPakError, RestoreOutcomeUnknown
 from pikpakget.pipeline import Pipeline
 
 
@@ -70,3 +70,20 @@ class TestWorkspace(unittest.TestCase):
         with self.assertRaises(PikPakError):
             self.pipeline.restore_one(dict(share_id='share'), self.node, self.record, '')
         self.assertNotIn('pending_restore', self.record)
+
+    def test_unknown_reply_with_multiple_candidates_never_guesses_or_reposts(self):
+        self.record['restored_id'] = None
+        self.cloud.restore.side_effect = RestoreOutcomeUnknown('lost', network=True)
+        self.cloud.list_folder.side_effect = [[], [self.item, dict(self.item, id='other')]]
+        for _ in range(2):
+            with self.assertRaises(RestoreOutcomeUnknown):
+                self.pipeline.restore_one(dict(share_id='share'), self.node, self.record, '')
+        self.assertIn('pending_restore', self.record)
+        self.cloud.restore.assert_called_once()
+        self.cloud.cleanup.assert_not_called()
+
+    def test_moved_after_reuse_is_not_deleted(self):
+        self.cloud.file.side_effect = [self.item, dict(self.item, parent_id='personal')]
+        self.assertEqual(self.pipeline.reuse_or_restore({}, self.node, self.record, ''), 'copy')
+        self.assertFalse(self.pipeline.forget(['copy']))
+        self.cloud.cleanup.assert_not_called()

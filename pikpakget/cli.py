@@ -264,7 +264,7 @@ def build_parser():
     parser.add_argument('--skip-bad-lines', action='store_true',
                         help='ignore unparsable link lines')
     parser.add_argument('-y', '--yes', action='store_true',
-                        help='auto-confirm deletion of all Pack From Shared items, '
+                        help='auto-confirm deletion of listed Pack From Shared items, '
                              'including items with unknown ownership')
     parser.add_argument('--log', default='auto', help="write a log file into each series' "
                                                      "progress directory (default), or '-' "

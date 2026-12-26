@@ -14,6 +14,7 @@ from pikpakget.api import captcha_sign, parse_share_url, share_root_id
 from pikpakget.catalogue import load_folder_map, parse_skip_ext, read_links, safe_name
 from pikpakget.output import human
 from pikpakget.pipeline import AUTH_STOP
+from pikpakget import local
 from pikpakget.state import State
 from pikpakget.stream import plan_segments
 
@@ -265,7 +266,7 @@ class RunLinkHarness(unittest.TestCase):
         self.downloads = []
 
     def partial(self, source='SHAREFILE1', link='https://mypikpak.com/s/EXAMPLEID1111111111'):
-        from pikpakget.local import partial_path
+        from pikpakget.fragments import partial_path
         path = partial_path(self.pipeline.args.state_dir, {'link_key': link, 'source_id': source})
         os.makedirs(os.path.dirname(path), exist_ok=True)
         return path
@@ -437,9 +438,9 @@ class TestVerifyCache(RunLinkHarness):
         path, node = self.prepare()
         record = {'verified_hash': 'ABC', 'verified_mtime': os.stat(path).st_mtime_ns,
                   'hash_piece': 1 << 20}
-        original = self.module.verify_content
-        self.module.verify_content = lambda *a, **k: self.fail('must reuse the cache')
-        self.addCleanup(setattr, self.module, 'verify_content', original)
+        original = local.verify_content
+        local.verify_content = lambda *a, **k: self.fail('must reuse the cache')
+        self.addCleanup(setattr, local, 'verify_content', original)
         self.assertTrue(self.pipeline.existing_matches(path, node, record))
 
     def test_a_changed_mtime_rehashes_and_updates_the_cache(self):
@@ -451,9 +452,9 @@ class TestVerifyCache(RunLinkHarness):
             calls.append(expected)
             return 1 << 20
 
-        original = self.module.verify_content
-        self.module.verify_content = fake
-        self.addCleanup(setattr, self.module, 'verify_content', original)
+        original = local.verify_content
+        local.verify_content = fake
+        self.addCleanup(setattr, local, 'verify_content', original)
         self.assertTrue(self.pipeline.existing_matches(path, node, record))
         self.assertEqual(calls, ['ABC'])
         self.assertEqual(record['verified_mtime'], os.stat(path).st_mtime_ns)
@@ -736,6 +737,22 @@ class TestExistingFileRecognition(RunLinkHarness):
             self.assertEqual(handle.read(), bytes(100))
         self.assertTrue(any('.conflict-' in name for name in os.listdir(os.path.dirname(path))))
 
+    def test_conflict_is_hashed_once_unless_local_file_changes(self):
+        from unittest.mock import patch
+        job, path = self.existing(b'a' * 100, fold(bytes(100), 1 << 20))
+        self.pipeline.args.verify = True
+        node = self.pipeline.inventory(job)['files'][0]
+        with patch.object(local, 'verify_content', wraps=local.verify_content) as verify:
+            self.assertFalse(self.pipeline.existing_matches(path, node))
+            self.assertFalse(self.pipeline.existing_matches(path, node))
+            self.assertEqual(verify.call_count, 1)
+            replacement = path + '.replacement'
+            with open(replacement, 'wb') as handle:
+                handle.write(bytes(100))
+            os.replace(replacement, path)
+            self.assertTrue(self.pipeline.existing_matches(path, node))
+            self.assertEqual(verify.call_count, 2)
+
     def test_changed_hash_matches_existing_content_without_transfer(self):
         job, path = self.existing(b'a' * 100, fold(b'a' * 100, 1 << 20))
         record = self.pipeline.state.file('SHAREFILE1', job['url'])
@@ -1003,7 +1020,8 @@ class TestPipelineStartup(unittest.TestCase):
         self.assertEqual(pipeline.run([]), 0)
         self.assertEqual([item['id'] for item in prompted[0]], ['old'])
         self.assertEqual(cloud.deleted, ['old'])
-        self.assertEqual(cloud.listed, ['pack', 'pack'])
+        # List for confirmation, recheck before deletion, verify after deletion.
+        self.assertEqual(cloud.listed, ['pack', 'pack', 'pack'])
 
 
 class TestStatusWithoutProgress(unittest.TestCase):
@@ -1066,7 +1084,7 @@ class TestStatusWithoutProgress(unittest.TestCase):
         self.pipeline.state.link(key).update({
             'order': 1, 'folder': 'Series', 'status': 'active',
             'file_count': 1199, 'total_bytes': 2000})
-        from pikpakget.local import partial_path
+        from pikpakget.fragments import partial_path
         partial = partial_path(self.pipeline.args.state_dir, self.pipeline.state.file('F1', key))
         os.makedirs(os.path.dirname(partial))
         with open(partial, 'wb') as handle:
@@ -2014,7 +2032,7 @@ class TestStopBetweenFiles(RunLinkHarness):
                'folder': 'Series', 'order': 1}
         self.assertEqual(self.pipeline.run_link(job), 'stopped')
         self.assertEqual(len(self.downloads), 1)
-        self.assertFalse(os.path.exists(os.path.join(self.lib, 'Series', '2.mp4.part')))
+        self.assertFalse(os.path.exists(self.partial('F2', job['url'])))
 
     def test_interrupt_during_transfer_keeps_cloud_copy_for_resume(self):
         from pikpakget.api import PikPakError
@@ -3044,8 +3062,8 @@ class TestSessionVersusOneBadLink(RunLinkHarness):
         self.pipeline.hash_hint = None
         sizes = self.pipeline.hash_sizes({'hash_piece': 2 << 20})
         self.assertEqual(sizes[0], 2 << 20)
-        self.assertEqual(len(sizes), len(self.module.PIECE_SIZES))
-        self.assertEqual(self.pipeline.hash_sizes(None)[0], self.module.PIECE_SIZES[0])
+        self.assertEqual(len(sizes), len(local.PIECE_SIZES))
+        self.assertEqual(self.pipeline.hash_sizes(None)[0], local.PIECE_SIZES[0])
         # the previous file's answer carries over to the next one in the same run
         self.pipeline.hash_hint = 4 << 20
         self.assertEqual(self.pipeline.hash_sizes(None)[0], 4 << 20)

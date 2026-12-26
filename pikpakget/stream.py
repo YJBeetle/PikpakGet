@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 
-from .local import segment_dirs
+from .fragments import segment_dirs
 from .api import PikPakError
 from .network import (TRANSPORT_ERRORS, check_stop, interruptible_wait, transport_error,
                       require_complete)
@@ -357,7 +357,7 @@ def download_stream(url, target, expected_size=0, resume_from=0, timeout=STALL_S
         if response.status == 206:
             expected_size = _check_range(response.headers.get('Content-Range'),
                                          resume_from, None, expected_size)
-        elif response.status == 200:
+        elif response.status == 200 or (request.type == 'file' and response.status is None):
             written = 0  # full response, restart from the beginning
         else:
             raise PikPakError(f'下载响应状态异常 HTTP {response.status}', network=True)

@@ -4,6 +4,13 @@ Changes since each release are listed here. Before 1.0, command and state format
 
 ## Unreleased
 
+- Store partial downloads under each series’ `.pikpakget/partials/`. Existing adjacent `.part` files stay untouched and will not resume.
+- Recheck cloud folder membership before cleanup. Recover pending restores from a saved folder snapshot after a connection failure.
+- Reject invalid API responses, incomplete pages and incorrect HTTP byte ranges.
+- Check existing content when its source hash changes, even without `--verify`.
+- Correct redirected transfer rates and completion logs for retained copies.
+- Separate local file handling, transfer fragments and cloud workspace operations from the download scheduler.
+
 ## 0.3.0 — 2026-12-26
 
 - Select files with `--file 'folder/189*.mp4'`. Use `--dry-run` to preview matches. A missing match, ambiguous path, truncated listing or selected file over quota causes a nonzero exit.
