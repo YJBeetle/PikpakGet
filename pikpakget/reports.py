@@ -1,6 +1,10 @@
 """Inventory CSV, environment diagnostics and local progress reports."""
 import collections
 import csv
+import ipaddress
+import json
+import urllib.parse
+import urllib.request
 import os
 import shutil
 import sys
@@ -8,6 +12,7 @@ import time
 
 from .fragments import partial_path
 from .api import CLOUD_FOLDER_NAME, DOT_DIR_NAME, PikPakError
+from .network import TRANSPORT_ERRORS
 from .output import human
 from .state import State
 
@@ -68,6 +73,40 @@ def write_inventory(jobs, inventory, output, capacity, log):
              f' | 单文件超过云盘配额、无法下载 {blocked} 个'
              + (f' | 后缀过滤跳过 {skipped} 个' if skipped else ''))
     return 1 if failed else 0
+
+
+def _proxy_route(host):
+    value = urllib.request.getproxies().get('https')
+    if not value:
+        return '未配置 HTTPS 代理，透明代理另计'
+    if urllib.request.proxy_bypass(host):
+        return '已配置 HTTPS 代理，但此域名绕过代理'
+    try:
+        proxy = urllib.parse.urlsplit(value if '://' in value else '//' + value)
+        if proxy.hostname:
+            return f'{proxy.hostname}:{proxy.port}' if proxy.port else proxy.hostname
+    except ValueError:
+        pass
+    return '代理地址格式异常'
+
+
+def _area_access():
+    # Use the public check without session headers or third-party IP services.
+    url = 'https://access.mypikpak.com/access_controller/v1/area_accessible'
+    try:
+        with urllib.request.urlopen(url, timeout=6) as response:
+            data = json.loads(response.read(16384))
+        if not isinstance(data, dict) or type(data.get('accessible')) is not bool:
+            raise ValueError
+        ip = ipaddress.ip_address(data['ip'])
+        prefix = 24 if ip.version == 4 else 48
+        network = ipaddress.ip_network((ip, prefix), strict=False)
+    except TRANSPORT_ERRORS + (ValueError, KeyError, TypeError):
+        return 'warn', '地区检测未返回有效结果，无法判断分享是否可用'
+    if data['accessible']:
+        return 'ok', f'地区检测通过，检测服务看到的出口网段为 {network}'
+    return 'warn', (f'地区检测未通过，检测服务看到的出口网段为 {network}。'
+                    '请核对 access.mypikpak.com 和 api-drive.mypikpak.com 的实际分流')
 
 
 def doctor(args, account_dir, client, case_insensitive, headroom):
@@ -164,18 +203,13 @@ def doctor(args, account_dir, client, case_insensitive, headroom):
                     busy.append(os.path.basename(root))
         check('并发实例', 'warn' if busy else 'ok',
               f'正在下载：{", ".join(busy)}' if busy else '没有系列被其他进程占用')
-    proxies = {key: value for key, value in os.environ.items() if 'proxy' in key.lower()}
-    if proxies:
-        check('出口', 'ok', '、'.join(f'{key}={value}' for key, value in sorted(proxies.items())))
-    else:
-        # observed: a login worked only after the user exported *_proxy by hand —
-        # neither urllib nor curl reads a system or desktop proxy configuration
-        check('出口', 'note', '无 *_proxy 环境变量（urllib 与 curl 都不读系统/桌面代理'
-                          '设置，只读环境变量；被 PikPak 按地址拒绝时看这里）')
+    check('分享 API 代理', 'note', _proxy_route('api-drive.mypikpak.com'))
+    check('地区检测代理', 'note', _proxy_route('access.mypikpak.com'))
     session = client.session
     if not session.access_token:
         check('会话', 'FAIL', '还没有可用会话；先运行 --login')
         return _doctor_verdict(rows)
+    check('PikPak 地区', *_area_access())
     minutes = int(session.expires_in() // 60)
     check('会话', 'ok' if session.data.get('refresh_token') else 'warn',
           f'user {session.user_id}，access_token 还有 {minutes} 分钟'

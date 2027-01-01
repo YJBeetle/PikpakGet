@@ -67,7 +67,7 @@ https://mypikpak.com/s/SHARE_ID_2	剧集
 | `python3 -m pikpakget --status` | 查看此下载目录的本地进度，账号被占用时也能运行 |
 | `python3 -m pikpakget links.txt --verify` | 下载时用云端 hash 检查已有文件 |
 | `python3 -m pikpakget links.txt --verify --dry-run` | 只读复核已有文件，不下载或改名 |
-| `python3 -m pikpakget --doctor` | 检查目录、锁、会话及网盘状态 |
+| `python3 -m pikpakget --doctor` | 检查目录、锁、会话、代理和 PikPak 地区检测结果 |
 
 常用参数：
 
@@ -120,6 +120,8 @@ https://mypikpak.com/s/SHARE_ID_2	剧集
 程序会保存已完成文件的记录，重跑同一命令可继续未完成部分。已完成的分享也会重新读取清单，以发现后来新增的文件。服务端明确返回下行流量上限时，当前账号会冷却 1 小时，程序尝试下一个可用账号；如果全部账号都在冷却，就等到最早到期的账号再试。1 小时只是重试间隔，不保证服务端流量届时已恢复；再次触及上限会重新计时。等待期间可按 Ctrl+C 退出。全部账号被其他进程锁住时仍会报告“没有可用账号”，会话失效或初始化失败也不会当作流量冷却。
 
 ## 文件校验与限制
+
+遇到 `Share Unavailable in Your Region` 时，请在运行下载的同一终端执行 `python3 -m pikpakget --doctor`。它会显示 HTTPS 代理选择和 PikPak 地区检测服务看到的出口网段，不显示代理密码。代理可以按域名分流，请在代理日志里分别核对 `api-drive.mypikpak.com`、`user.mypikpak.com` 和 `access.mypikpak.com`。地区检测通过也不保证具体分享可用。
 
 网络故障统一按临时错误处理，不据此判断账号失效、分享不可用或触及流量上限。可安全重发的 API 请求（包括续期、自动校验凭证、分享枚举和按 ID 清理）最多尝试 5 次，退避等待可被 Ctrl+C 中断；嵌套调用耗尽重试后直接上报，不再成倍重试。
 

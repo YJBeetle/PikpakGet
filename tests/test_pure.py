@@ -1372,6 +1372,13 @@ class TestDoctor(RunLinkHarness):
     verdicts have to be right: an absent curl with --connections 4 is a failure, a
     stranger's cloud copy is only a warning."""
 
+    def setUp(self):
+        from unittest.mock import patch
+        super().setUp()
+        probe = patch('pikpakget.reports._area_access', return_value=('ok', '地区检测通过'))
+        probe.start()
+        self.addCleanup(probe.stop)
+
     def stub_client(self, **overrides):
         import types
         from pikpakget import reports
@@ -1423,17 +1430,17 @@ class TestDoctor(RunLinkHarness):
         self.assertEqual(code, 1)
         self.assertIn('curl', output)
 
-    def test_the_proxy_line_says_what_a_desktop_proxy_would_not(self):
-        import unittest.mock
+    def test_proxy_diagnostics_redact_credentials_and_honor_bypass(self):
+        from unittest.mock import patch
         self.stub_client()
-        environment = {key: value for key, value in os.environ.items()
-                       if 'proxy' not in key.lower()}
-        with unittest.mock.patch.dict(os.environ, environment, clear=True):
-            _, output = self.run_doctor()
-        self.assertIn('不读系统/桌面代理', output)
-        with unittest.mock.patch.dict(os.environ, {'HTTPS_PROXY': 'http://127.0.0.1:7890'}):
+        with patch('urllib.request.getproxies', return_value={
+                'https': 'http://secret:password@127.0.0.1:7890/query?token=private'}), \
+                patch('urllib.request.proxy_bypass', side_effect=lambda host: host.startswith('access.')):
             _, output = self.run_doctor()
         self.assertIn('127.0.0.1:7890', output)
+        self.assertIn('绕过代理', output)
+        for private in ('secret', 'password', 'private'):
+            self.assertNotIn(private, output)
 
     def test_staging_folder_leftovers_are_only_a_warning(self):
         self.stub_client(list_folder=lambda parent='*': (
@@ -1529,6 +1536,18 @@ class TestShareTruncationFlag(unittest.TestCase):
         client.share_children = lambda *args: self.fail('prohibited share must not be listed')
         with self.assertRaisesRegex(PikPakError, 'PROHIBITED.*current region'):
             client.walk_share('S')
+
+    def test_region_rejection_on_later_page_cannot_finish_listing(self):
+        from pikpakget.api import Client, PikPakError
+        from unittest.mock import Mock
+        client = Client(session_path=None)
+        client.call = Mock(side_effect=[
+            {'share_status': 'OK', 'files': [{'id': 'a'}], 'next_page_token': 'page2'},
+            {'share_status': 'PROHIBITED', 'share_status_text': 'Share Unavailable in Your Region',
+             'files': []}])
+        with self.assertRaisesRegex(PikPakError, 'PROHIBITED.*--doctor') as raised:
+            list(client.share_children('share', '', 'folder'))
+        self.assertFalse(raised.exception.transient)
 
     def test_empty_root_is_not_marked_complete(self):
         from pikpakget.api import Client, PikPakError

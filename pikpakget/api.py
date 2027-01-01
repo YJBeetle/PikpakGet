@@ -164,6 +164,15 @@ def _decode_response(status, raw):
         'error_description': '服务端未返回有效的 JSON 对象'}
 
 
+def _check_share_status(body):
+    status = body.get('share_status')
+    if status and status != 'OK':
+        reason = body.get('share_status_text') or '服务端未提供说明'
+        if status == 'PROHIBITED' and 'region' in reason.lower():
+            reason += '。请运行 --doctor 检查出口，并核对代理对 api-drive.mypikpak.com 的分流规则'
+        raise PikPakError(f'分享不可用（{status}）：{reason}')
+
+
 def _is_folder(item):
     return item.get('kind') == 'drive#folder'
 
@@ -568,10 +577,7 @@ class Client:
         starts the walk inside a folder named by the share link, treating that
         folder as the root."""
         info = self.share_info(share_id, pass_code)
-        status = info.get('share_status')
-        if status and status != 'OK':
-            reason = info.get('share_status_text') or '服务端未提供说明'
-            raise PikPakError(f'分享不可用（{status}）：{reason}')
+        _check_share_status(info)
         token = info.get('pass_code_token') or ''
         # /v1/share includes only the first root page. /v1/share/detail can
         # paginate the root just as it does nested folders.
@@ -635,6 +641,8 @@ class Client:
             if page_token:
                 request['page_token'] = page_token
             body = self.call('GET', path, params=request)
+            if path == '/v1/share/detail':
+                _check_share_status(body)
             files = body.get('files')
             page_token = body.get('next_page_token')
             if (not isinstance(files, list)

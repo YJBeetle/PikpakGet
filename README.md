@@ -67,7 +67,7 @@ Before restoring a file, the tool records which items are already in the folder.
 | `python3 -m pikpakget --status` | Show local progress for this library, even while an account is busy |
 | `python3 -m pikpakget links.txt --verify` | Hash-check existing files while downloading |
 | `python3 -m pikpakget links.txt --verify --dry-run` | Audit existing files without downloads or changes |
-| `python3 -m pikpakget --doctor` | Check directories, locks, session, and drive state |
+| `python3 -m pikpakget --doctor` | Check directories, locks, session, proxy routing and PikPak area availability |
 
 | Option | Default | Effect |
 |---|---|---|
@@ -118,6 +118,8 @@ The account ID is derived from the server user ID. Signing in again to the same 
 Rerun the same command to continue unfinished files. Completed shares are listed again so newly added files can be found. If the server reports a downstream traffic cap, the tool tries the next available account. If all accounts are cooling, it waits for the earliest one-hour retry time; another cap restarts that account's timer. An hour is a retry interval, not a guarantee that the server quota has reset. Ctrl+C interrupts the wait. If all accounts are occupied by local processes, it reports “no available account.” Session and workspace failures do not start traffic cooldowns.
 
 ## Verification and limits
+
+For `Share Unavailable in Your Region`, run `python3 -m pikpakget --doctor` in the same shell. It shows HTTPS proxy selection and the network prefix seen by PikPak’s area check without exposing proxy passwords. Check the proxy logs for `api-drive.mypikpak.com`, `user.mypikpak.com` and `access.mypikpak.com` individually. A successful area check does not guarantee access to a particular share.
 
 Network failures share one transient-error policy and do not imply invalid credentials, an unavailable share, or an account traffic cap. Replay-safe API requests, including refresh, shield credentials, listing and cleanup by ID, make at most five attempts with interruptible backoff. Exhaustion in a nested call propagates without multiplying retries.
 

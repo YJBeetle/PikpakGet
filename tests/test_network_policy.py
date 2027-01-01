@@ -155,3 +155,18 @@ class TestMalformedResponses(unittest.TestCase):
             with self.assertRaises(PikPakError) as raised:
                 client.walk_share('s')
             self.assertTrue(raised.exception.transient)
+
+
+class TestRegionProbe(unittest.TestCase):
+    def test_public_probe_masks_address_and_handles_invalid_replies(self):
+        from pikpakget.reports import _area_access
+        for body, level, detail in [
+                (b'{"accessible":false,"ip":"192.0.2.36"}', 'warn', '192.0.2.0/24'),
+                (b'{"accessible":true,"ip":"2001:db8::12"}', 'ok', '2001:db8::/48'),
+                (b'{}', 'warn', '无法判断'), (b'invalid', 'warn', '无法判断')]:
+            with mock.patch('urllib.request.urlopen') as request:
+                request.return_value.__enter__.return_value.read.return_value = body
+                actual, message = _area_access()
+                self.assertEqual(actual, level)
+                self.assertIn(detail, message)
+                self.assertNotIn('192.0.2.36', message)
